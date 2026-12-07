@@ -1,0 +1,79 @@
+"""WSL2、开发机共用的比赛入口。"""
+import argparse
+import fcntl
+import json
+from pathlib import Path
+
+import torch
+
+from track1.data import read, test_rows, write
+from track1.experiment import blind, frozen, sources, train_suite
+from track1.train import predict_rows
+
+CANDIDATES = ["linear", "xlm-A", "xlm-B", "qwen-A", "qwen-B", "qwen-C", "qwen-D"]
+
+
+def positive(value):
+    n = int(value)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return n
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    sub = cli.add_subparsers(dest="action", required=True)
+    for name in ("prepare", "run", "predict", "blind", "check-gpu", "smoke"):
+        cmd = sub.add_parser(name)
+        if name != "smoke":
+            cmd.add_argument("--work", type=Path, default=Path("work"))
+        if name == "run":
+            cmd.add_argument("--models", nargs="+", choices=CANDIDATES, default=CANDIDATES)
+            cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
+            for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):
+                cmd.add_argument("--" + key, type=positive, default=default)
+        if name == "predict":
+            cmd.add_argument("--input", type=Path, required=True)
+            cmd.add_argument("--output", type=Path, required=True)
+    args = cli.parse_args()
+    if args.action == "smoke":
+        from track1.smoke import smoke
+        smoke()
+        return
+    work = args.work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    if args.action == "check-gpu":
+        from track1.smoke import check_gpu
+        check_gpu(device)
+        return
+    if args.action == "predict":
+        if args.input.resolve() == args.output.resolve():
+            cli.error("输入、输出需要使用不同的文件名")
+        rows = test_rows(args.input)
+        folder, fingerprint = frozen(work)
+        probs = predict_rows(folder, rows, device)
+        write(args.output, [dict(id=r["id"], label=int(p.argmax())) for r, p in zip(rows, probs, strict=True)])
+        print(f"已生成 {len(rows)} 项预测，权重 {fingerprint['weights_sha256']}")
+        return
+    with (work / ".training.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            cli.error("同一工作目录已有训练或评测进程")
+        if args.action == "blind":
+            print(json.dumps(blind(work, device), ensure_ascii=False))
+            return
+        if args.action == "run" and any(n != "linear" for n in args.models) and device.type != "cuda":
+            cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU；本机可执行 smoke 或 run --models linear")
+        source, split = sources(work)
+        if args.action == "prepare":
+            print(json.dumps({k: v for k, v in read(split).items() if k not in ("groups", "near_matches")}, ensure_ascii=False))
+        else:
+            if args.tokens < 4 or len(set(args.models)) != len(args.models) or len(set(args.seeds)) != len(args.seeds):
+                cli.error("每窗至少 4 token，模型和种子列表应各自唯一")
+            train_suite(work, source, split, args, device)
+
+
+if __name__ == "__main__":
+    main()
