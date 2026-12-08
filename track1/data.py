@@ -108,6 +108,18 @@ def normalize(s):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s).casefold()).strip()
 
 
+def extent(h, x):
+    # HWT 和 LGT 使用端点，HLT 用字符一到三元组余弦距离估计改动程度。
+    values = []
+    for n in (1, 2, 3):
+        a = Counter(h[i:i + n] for i in range(len(h) - n + 1))
+        b = Counter(x[i:i + n] for i in range(len(x) - n + 1))
+        denom = (sum(v*v for v in a.values()) * sum(v*v for v in b.values())) ** .5
+        if denom:
+            values.append(sum(v * b[k] for k, v in a.items()) / denom)
+    return 1 - np.mean(values) if values else -1.
+
+
 def pilot_group(gid):
     m = re.fullmatch(r"train-(\d+)", gid)
     return bool(m and any(a <= int(m[1]) <= b for a, b in RANGES))
@@ -226,12 +238,45 @@ def prepare(source, output, seed=20261207):
     return split
 
 
-def dataset(source, split_path, phase):
+def verified_split(split_path, source=None):
     split = read(split_path)
+    owners = {}
+    for gid, (phase, _, cluster) in split["groups"].items():
+        if phase not in ("train", "dev", "blind") or not isinstance(cluster, str) or not cluster:
+            raise ValueError(f"切分记录无效：{gid}")
+        if owners.setdefault(cluster, phase) != phase:
+            raise ValueError(f"来源簇 {cluster} 跨越多个切分")
+    if source is not None:
+        verified_source_rows(source, split)
+    return split
+
+
+def verified_source_rows(source, split):
     if digest(source) != split["source_sha256"]:
         raise ValueError("数据版本与切分指纹不一致")
+    raw = read(source)
+    groups = split["groups"]
+    if len(raw) != len(groups) or {r["group_id"] for r in raw} != groups.keys():
+        raise ValueError("原始组与切分清单不一致")
+    owners = {}
+    for row in raw:
+        gid = row["group_id"]
+        phase = groups[gid][0]
+        for field in FIELDS:
+            text = normalize(row[field])
+            if text:
+                key = hashlib.sha256(text.encode()).digest()
+                first_phase, first_gid = owners.setdefault(key, (phase, gid))
+                if first_phase != phase:
+                    raise ValueError(f"规范化文本跨越切分：{first_gid} ({first_phase}) 与 {gid} ({phase})")
+    return raw
+
+
+def dataset(source, split_path, phase):
+    split = verified_split(split_path)
+    raw = verified_source_rows(source, split)
     examples = []
-    for row in read(source):
+    for row in raw:
         gid = row["group_id"]
         name, lang, cluster = split["groups"][gid]
         if name == phase:
@@ -245,16 +290,18 @@ def f1_metrics(y, pred):
     cm = np.zeros((3, 3), dtype=int)
     np.add.at(cm, (np.asarray(y, int), np.asarray(pred, int)), 1)
     f1 = 2 * cm.diagonal() / np.maximum(cm.sum(0) + cm.sum(1), 1)
-    return dict(n=len(y), macro_f1=float(f1.mean()), class_f1=f1.tolist(), confusion=cm.tolist(),
+    errors = {"HWT->HLT": int(cm[0, 2]), "HLT->HWT": int(cm[2, 0]), "HLT->LGT": int(cm[2, 1])}
+    return dict(n=len(y), hlt_n=int(cm[2].sum()), errors=errors, macro_f1=float(f1.mean()), class_f1=f1.tolist(), confusion=cm.tolist(),
                 hlt_recall=float(cm[2, 2] / max(cm[2].sum(), 1)))
 
 
 def metrics(rows, probs):
     y = np.array([r["label"] for r in rows])
     pred = np.argmax(probs, axis=1)
-    lang = np.array([r["lang"] for r in rows])
+    targets = ("ar", "de", "en", "es", "fr", "pt", "ru", "zh", "unknown")
+    lang = np.array([r["lang"] if r.get("lang") in targets else "unknown" for r in rows])
     report = f1_metrics(y, pred)
-    report["by_language"] = {k: f1_metrics(y[lang == k], pred[lang == k]) for k in sorted(set(lang))}
+    report["by_language"] = {k: f1_metrics(y[lang == k], pred[lang == k]) for k in targets}
     return report
 
 

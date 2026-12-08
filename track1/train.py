@@ -1,4 +1,5 @@
 """训练、断点恢复和独立单篇预测。"""
+import math
 import random
 import time
 
@@ -6,7 +7,9 @@ import numpy as np
 import torch
 
 from track1 import linear
-from track1.data import atomic, metrics, read, write
+from track1.data import atomic, digest, metrics, read, write
+from track1.evaluation import evaluate, format_metrics, format_probabilities
+from track1.runs import verify_weights, weight_file
 from track1.network import Detector, batch, encode, shuffled_targets, tokenizer, training_loss
 
 
@@ -44,14 +47,50 @@ def score(model, items, pad, device, size):
     return np.array(parts).reshape(-1, 3)
 
 
-def report(folder, rows, probs):
-    result = metrics(rows, probs)
-    write(folder / "dev_predictions.json", [dict(id=r["id"], p=v) for r, v in zip(rows, probs.tolist())])
+def save_probabilities(path, rows, probs):
+    write(path, [dict(id=r["id"], p=v) for r, v in zip(rows, probs.tolist(), strict=True)])
+
+
+def save_format_report(folder, rows, probs, normalized, result):
+    path = folder / "dev_format_predictions.json"
+    save_probabilities(path, rows, normalized)
+    result["format_sha256"] = digest(path)
+    result.setdefault("slices", {})["format_normalized"] = format_metrics(rows, probs, normalized)
+
+
+def save_dev_metrics(folder, result):
+    config_path = folder / "config.json"
+    if config_path.is_file():
+        result.update(config_sha256=digest(config_path), dev_sha256=digest(folder / "dev_predictions.json"),
+                      weights_sha256=digest(weight_file(folder, read(config_path))))
     write(folder / "metrics.json", result)
+
+
+def report(folder, rows, probs, slices=None, references=None, format_predict=None):
+    result = evaluate(rows, probs, slices, references)
+    dev_path = folder / "dev_predictions.json"
+    save_probabilities(dev_path, rows, probs)
+    if format_predict is None:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        format_predict = lambda items: predict_rows(folder, items, device)
+    normalized = format_probabilities(rows, probs, format_predict)
+    save_format_report(folder, rows, probs, normalized, result)
+    save_dev_metrics(folder, result)
     return result
 
 
-def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None):
+def step_lr(cfg, step, total):
+    # step 从 0 起；在优化器更新前设定，断点恢复后使用相同的更新编号。
+    warm = math.ceil(total * cfg.get("warmup_ratio", 0.))
+    if step < warm:
+        return cfg["lr"] * (step + 1) / warm
+    if cfg.get("lr_schedule", "constant") == "cosine":
+        progress = (step - warm) / max(1, total - warm)
+        return cfg["lr"] * .5 * (1 + math.cos(math.pi * progress))
+    return cfg["lr"]
+
+
+def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, slices=None, references=None):
     seed, size, accum = cfg["seed"], cfg["batch"], cfg["accum"]
     torch.manual_seed(seed)
     model = Detector(cfg, device)
@@ -61,15 +100,28 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None):
         items = shuffled_targets(items, seed)
     resume, best_path = folder / "resume.pt", folder / "best.pt"
     epoch, offset, updates, best, seconds = 0, 0, 0, -1., 0.
+    total = cfg["epochs"] * math.ceil(len(items) / (size * accum))
+    scheduled = cfg.get("warmup_ratio", 0.) > 0 or cfg.get("lr_schedule") == "cosine"
+    lr_steps = 0
     if resume.exists():
         state = torch.load(resume, map_location="cpu", weights_only=True)
-        restore(model, state["weights"])
-        opt.load_state_dict(state["optimizer"])
-        scaler.load_state_dict(state["scaler"])
-        epoch, offset, updates, best, seconds = (state[k] for k in ("epoch", "offset", "updates", "best", "seconds"))
-        torch.set_rng_state(state["rng"])
-        if device.type == "cuda":
-            torch.cuda.set_rng_state(state["cuda_rng"], device)
+        can_resume = True
+        if state["best"] >= 0:
+            try:
+                verify_weights(best_path, cfg)
+            except ValueError:
+                can_resume = False
+        if can_resume:
+            lr_steps = state.get("lr_steps", state["updates"])
+            restore(model, state["weights"])
+            opt.load_state_dict(state["optimizer"])
+            scaler.load_state_dict(state["scaler"])
+            epoch, offset, updates, best, seconds = (state[k] for k in ("epoch", "offset", "updates", "best", "seconds"))
+            torch.set_rng_state(state["rng"])
+            if device.type == "cuda":
+                torch.cuda.set_rng_state(state["cuda_rng"], device)
+        else:
+            print("断点引用的最佳权重无效，从头训练", flush=True)
         del state
     start = time.monotonic()
     docs_seen = tokens_seen = 0
@@ -78,7 +130,7 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None):
 
     def checkpoint():
         save_state(resume, dict(weights=trainable(model), optimizer=opt.state_dict(), scaler=scaler.state_dict(),
-                                epoch=epoch, offset=offset, updates=updates, best=best, rng=torch.get_rng_state(),
+                                epoch=epoch, offset=offset, updates=updates, lr_steps=lr_steps, best=best, rng=torch.get_rng_state(),
                                 cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
                                 seconds=seconds + time.monotonic() - start))
 
@@ -97,8 +149,14 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None):
                 scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+            if scheduled:
+                for group_params in opt.param_groups:
+                    group_params["lr"] = step_lr(cfg, lr_steps, total)
+                scale = scaler.get_scale()
             scaler.step(opt)
             scaler.update()
+            if scheduled and scaler.get_scale() >= scale:
+                lr_steps += 1
             offset += len(group)
             updates += 1
             docs_seen += len(group)
@@ -126,21 +184,25 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None):
     write(folder / "runtime.json", dict(seconds=seconds + time.monotonic() - start, updates=updates,
                                         device=str(device), torch=str(torch.__version__),
                                         peak_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0))
-    report(folder, dev_rows, score(model, dev, pad, device, size))
+    def score_normalized(rows):
+        normalized = encode(tokenizer(cfg), rows, cfg, supervised=False)
+        return score(model, normalized, pad, device, size)
+
+    report(folder, dev_rows, score(model, dev, pad, device, size), slices, references, score_normalized)
     resume.unlink(missing_ok=True)
 
 
-def predict_rows(folder, rows, device):
+def predict_rows(folder, rows, device, *, single=False, local_files_only=False):
     cfg = read(folder / "config.json")
     if cfg["family"] == "linear":
-        return linear.predict(rows, folder / "linear.joblib")
+        return linear.predict(rows, folder / "linear.joblib", size=1 if single else 32)
     if cfg["quantized"] and device.type != "cuda":
         raise RuntimeError("正式 Qwen NF4 推理需要 CUDA")
-    tok = tokenizer(cfg)
+    tok = tokenizer(cfg, local_files_only=local_files_only)
     pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-    model = Detector(cfg, device)
+    model = Detector(cfg, device, local_files_only=local_files_only)
     restore(model, torch.load(folder / "best.pt", map_location="cpu", weights_only=True))
     result = []
     for part in linear.chunks(rows, 128):
-        result.extend(score(model, encode(tok, part, cfg, supervised=False), pad, device, cfg["batch"]))
+        result.extend(score(model, encode(tok, part, cfg, supervised=False), pad, device, 1 if single else cfg["batch"]))
     return np.array(result).reshape(-1, 3)

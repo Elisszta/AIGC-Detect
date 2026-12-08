@@ -2,13 +2,15 @@
 import argparse
 import fcntl
 import json
+import math
 from pathlib import Path
 
 import torch
 
 from track1.data import read, test_rows, write
-from track1.experiment import blind, frozen, sources, train_suite
-from track1.train import predict_rows
+from track1.experiment import blind, sources, train_suite
+from track1.ensemble import build_ensemble
+from track1.freeze import freeze, frozen, predict_target
 
 CANDIDATES = ["linear", "xlm-A", "xlm-B", "qwen-A", "qwen-B", "qwen-C", "qwen-D"]
 
@@ -23,19 +25,36 @@ def positive(value):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="action", required=True)
-    for name in ("prepare", "run", "predict", "blind", "check-gpu", "smoke"):
+    for name in ("prepare", "run", "predict", "freeze", "blind", "ensemble", "check-gpu", "smoke"):
         cmd = sub.add_parser(name)
         if name != "smoke":
             cmd.add_argument("--work", type=Path, default=Path("work"))
         if name == "run":
-            cmd.add_argument("--models", nargs="+", choices=CANDIDATES, default=CANDIDATES)
+            cmd.add_argument("--models", nargs="+", choices=CANDIDATES + ["xlm-large-A", "xlm-large-B"], default=CANDIDATES)
             cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
             for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):
                 cmd.add_argument("--" + key, type=positive, default=default)
+            cmd.add_argument("--layout", choices=["windows", "contiguous", "head_tail"], default="windows")
+            cmd.add_argument("--lr", type=float)
+            cmd.add_argument("--warmup-ratio", type=float, default=0.)
+            cmd.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant")
+            cmd.add_argument("--lora-rank", type=positive, default=16)
+            cmd.add_argument("--lora-targets", choices=["default", "extended"], default="default")
+        if name in ("freeze", "blind"):
+            choice = cmd.add_mutually_exclusive_group()
+            choice.add_argument("--run-dir", type=Path)
+            choice.add_argument("--ensemble", "--ensemble-spec", type=Path)
+        if name == "ensemble":
+            cmd.add_argument("--run-dirs", nargs="+", type=Path, required=True)
+            cmd.add_argument("--folds", type=positive, default=5)
+            cmd.add_argument("--output", type=Path)
         if name == "predict":
             cmd.add_argument("--input", type=Path, required=True)
             cmd.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
+    if args.action == "run" and (not 0 <= args.warmup_ratio <= 1 or
+                                 (args.lr is not None and (not math.isfinite(args.lr) or args.lr <= 0))):
+        cli.error("学习率须为正有限值，预热比例应在 [0, 1] 范围")
     if args.action == "smoke":
         from track1.smoke import smoke
         smoke()
@@ -51,18 +70,28 @@ def main():
         if args.input.resolve() == args.output.resolve():
             cli.error("输入、输出需要使用不同的文件名")
         rows = test_rows(args.input)
-        folder, fingerprint = frozen(work)
-        probs = predict_rows(folder, rows, device)
+        target, fingerprint = frozen(work, device=device)
+        probs = predict_target(work, target, rows, device)
         write(args.output, [dict(id=r["id"], label=int(p.argmax())) for r, p in zip(rows, probs, strict=True)])
-        print(f"已生成 {len(rows)} 项预测，权重 {fingerprint['weights_sha256']}")
+        key = "ensemble_sha256" if "ensemble" in fingerprint else "weights_sha256"
+        print(f"已生成 {len(rows)} 项预测，指纹 {fingerprint[key]}")
         return
     with (work / ".training.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             cli.error("同一工作目录已有训练或评测进程")
+        if args.action == "ensemble":
+            result = build_ensemble(work, work / "raw/train.json", work / "split.json", args.run_dirs,
+                                    args.output or work / "ensemble.json", args.folds)
+            print(json.dumps(result["metrics"], ensure_ascii=False))
+            return
+        if args.action == "freeze":
+            _, fingerprint = freeze(work, args.run_dir, args.ensemble, device)
+            print(json.dumps(fingerprint, ensure_ascii=False))
+            return
         if args.action == "blind":
-            print(json.dumps(blind(work, device), ensure_ascii=False))
+            print(json.dumps(blind(work, device, args.run_dir, args.ensemble), ensure_ascii=False))
             return
         if args.action == "run" and any(n != "linear" for n in args.models) and device.type != "cuda":
             cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU；本机可执行 smoke 或 run --models linear")

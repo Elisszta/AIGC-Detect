@@ -1,0 +1,225 @@
+"""从同一切分的已完成产物重建候选表，兼容第一版 run 目录。"""
+import json
+import os
+import zipfile
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+import joblib
+import numpy as np
+import torch
+from sklearn.linear_model import SGDClassifier
+from transformers import XLMRobertaConfig, XLMRobertaModel
+
+from track1 import linear
+from track1.data import digest, read
+from track1.evaluation import bootstrap, difference
+from track1.network import MODELS
+
+
+def run_path(work, value):
+    path = Path(value)
+    relative = work / path
+    if relative.exists() or not path.exists():
+        return relative.resolve()
+    return path.resolve()
+
+
+def weight_file(folder, cfg):
+    return folder / ("linear.joblib" if cfg["family"] == "linear" else "best.pt")
+
+
+def verify_xlm_backbone(state, cfg, hidden):
+    if (cfg["model"], cfg["revision"]) == MODELS[cfg["family"]]:
+        # 两个固定发布版本的参数维度；离线校准机器无需另行下载底座配置。
+        width, layers, heads = (768, 12, 12) if cfg["family"] == "xlm" else (1024, 24, 16)
+        config = XLMRobertaConfig(hidden_size=width, num_hidden_layers=layers, num_attention_heads=heads,
+                                  intermediate_size=4*width, vocab_size=250002, type_vocab_size=1,
+                                  max_position_embeddings=514)
+    else:
+        config = XLMRobertaConfig.from_pretrained(cfg["model"], revision=cfg["revision"], local_files_only=True)
+    with torch.device("meta"):
+        backbone = XLMRobertaModel(config, add_pooling_layer=False)
+    expected = {f"core.{k}": v.shape for k, v in backbone.named_parameters()}
+    actual = {k: v.shape for k, v in state.items() if k.startswith("core.")}
+    if config.hidden_size != hidden or actual != expected:
+        raise ValueError("XLM-R 底座参数名或形状与模型配置不一致")
+
+
+def verify_weights(path, cfg, recorded_hash=None):
+    if not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"{path} 缺少完整权重")
+    if recorded_hash is not None and digest(path) != recorded_hash:
+        raise ValueError(f"{path} 权重指纹不一致")
+    try:
+        if cfg["family"] == "linear":
+            idf, estimator = joblib.load(path)
+            width = linear.VECTORIZER.n_features
+            if (not isinstance(estimator, SGDClassifier) or estimator.loss != "log_loss"
+                    or estimator.n_features_in_ != width or not np.array_equal(estimator.classes_, [0, 1, 2])
+                    or idf.shape != (width,) or estimator.coef_.shape != (3, width) or estimator.intercept_.shape != (3,)
+                    or not all(np.isfinite(v).all() for v in (idf, estimator.coef_, estimator.intercept_))):
+                raise ValueError("TF-IDF 或三分类器参数无效")
+        else:
+            # 旧版没有文件哈希，流式校验归档 CRC。读取张量元数据无需加载数 GB 底座到内存。
+            if recorded_hash is None:
+                with zipfile.ZipFile(path) as archive:
+                    if archive.testzip() is not None:
+                        raise ValueError("归档 CRC 不一致")
+            state = torch.load(path, map_location="meta", weights_only=True, mmap=True)
+            if not isinstance(state, dict) or not all(isinstance(v, torch.Tensor) and v.is_floating_point()
+                                                       and v.numel() for v in state.values()):
+                raise ValueError("需要非空浮点权重张量")
+            hidden = state["project.weight"].shape[1]
+            shapes = {"project.weight": (128, hidden), "project.bias": (128,), "classifier.weight": (3, 512),
+                      "classifier.bias": (3,), "edit.weight": (1, 512), "edit.bias": (1,),
+                      "pair.0.weight": (64, 256), "pair.0.bias": (64,), "pair.2.weight": (1, 64), "pair.2.bias": (1,)}
+            if any(tuple(state[k].shape) != shape for k, shape in shapes.items()):
+                raise ValueError("检测头参数形状无效")
+            if cfg["family"] == "qwen":
+                rank = cfg.get("lora_rank", 16)
+                adapters = {k for k in state if k.startswith("core.") and ".lora_A." in k}
+                if not adapters or any(state[k].ndim != 2 or state[k].shape[0] != rank
+                                       or state[k.replace(".lora_A.", ".lora_B.")].shape[1] != rank for k in adapters):
+                    raise ValueError("Qwen LoRA 参数无效")
+            else:
+                verify_xlm_backbone(state, cfg, hidden)
+    except Exception as exc:
+        raise ValueError(f"{path} 的权重文件无法用于该模型：{exc}") from exc
+
+
+def reject_control(cfg):
+    if cfg["candidate"] == "qwen-D" or (cfg["family"] == "qwen" and cfg.get("variant") == "D"):
+        raise ValueError("qwen-D 是负对照，不能用于融合或冻结")
+
+
+def require_submission_model(run, evidence):
+    reject_control(run.cfg)
+    if run.cfg["candidate"] == "qwen-C" and not admitted_c(run, evidence):
+        raise ValueError("qwen-C 缺少该种子及同配置复跑的 B、D 配对证据")
+
+
+@dataclass
+class Run:
+    name: str
+    cfg: dict
+    probs: np.ndarray
+    sample: tuple
+    normalized: np.ndarray | None = None
+
+    def record(self):
+        return dict(candidate=self.cfg["candidate"], seed=self.cfg["seed"], dir=self.name, macro_f1=self.sample[0])
+
+
+def completed(work, folder, rows, split_hash):
+    cfg = read(folder / "config.json")
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("candidate"), str):
+        raise ValueError(f"{folder} 模型配置无效")
+    if cfg["split"] != split_hash:
+        raise ValueError(f"{folder} 与评测切分不匹配")
+    family, _, variant = cfg["candidate"].rpartition("-")
+    if (cfg["family"] not in {"linear", "xlm", "xlm-large", "qwen"} or cfg["family"] != (family or cfg["candidate"])
+            or type(cfg["seed"]) is not int or (family and cfg.get("variant") != variant)):
+        raise ValueError(f"{folder} 的模型配置与候选名不一致")
+    scores = read(folder / "metrics.json")
+    if not isinstance(scores, dict):
+        raise ValueError(f"{folder} 开发指标无效")
+    weight = weight_file(folder, cfg)
+    verify_weights(weight, cfg, scores.get("weights_sha256", cfg.get("weights_sha256")))
+    for key, name in (("config_sha256", "config.json"), ("dev_sha256", "dev_predictions.json"),
+                      ("format_sha256", "dev_format_predictions.json")):
+        if key in scores and digest(folder / name) != scores[key]:
+            raise ValueError(f"{folder / name} 指纹不一致")
+    probs = read_probabilities(folder / "dev_predictions.json", rows)
+    sample = bootstrap(rows, probs)
+    if (not np.isclose(sample[0], scores["macro_f1"], rtol=0, atol=1e-8)
+            or scores.get("n", len(rows)) != len(rows)):
+        raise ValueError(f"{folder} 开发分数或篇数与预测不一致")
+    normalized = read_probabilities(folder / "dev_format_predictions.json", rows) if "format_sha256" in scores else None
+    return Run(os.path.relpath(folder.resolve(), work.resolve()), cfg, probs, sample, normalized)
+
+
+def read_probabilities(path, rows):
+    saved = read(path)
+    by_id = {r["id"]: r["p"] for r in saved}
+    if len(by_id) != len(saved) or by_id.keys() != {r["id"] for r in rows}:
+        raise ValueError(f"{path} 开发预测 ID 不一致")
+    probs = np.array([by_id[r["id"]] for r in rows], dtype=float)
+    if (probs.shape != (len(rows), 3) or not np.isfinite(probs).all() or (probs < 0).any()
+            or (probs > 1).any() or not np.allclose(probs.sum(axis=1), 1, atol=1e-5)):
+        raise ValueError(f"{path} 开发概率无效")
+    return probs
+
+
+def catalog(work, rows, split_hash):
+    runs = {}
+    for folder in sorted((work / "runs").glob("*")):
+        if not (folder / "metrics.json").is_file():
+            continue
+        try:
+            run = completed(work, folder, rows, split_hash)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"跳过未验证的实验 {folder.name}：{exc}", flush=True)
+            continue
+        runs[run.name] = run
+    return runs
+
+
+def order_study(cfg):
+    return json.dumps({k: v for k, v in cfg.items() if k not in ("candidate", "variant", "seed")}, sort_keys=True)
+
+
+def order_evidence(runs):
+    groups = {}
+    for run in runs:
+        if run.cfg["family"] == "qwen":
+            group = groups.setdefault(order_study(run.cfg), {})
+            group.setdefault(run.cfg["seed"], defaultdict(list))[run.cfg["variant"]].append(run)
+    evidence = {}
+    for key, group in groups.items():
+        comparisons = {}
+        winners_by_seed = []
+        for seed, variants in group.items():
+            if not {"B", "C", "D"} <= variants.keys():
+                continue
+            # 对照有多个目录时取分数最高者，平局按目录名稳定选择。
+            controls = {v: min(variants[v], key=lambda r: (-r.sample[0], r.name)) for v in ("B", "D")}
+            winners = set()
+            for run in variants["C"]:
+                deltas = []
+                for variant, ref in controls.items():
+                    pair = difference(run.sample, ref.sample)
+                    label = f"{seed}:C-{variant}"
+                    if len(variants["C"]) > 1:
+                        label += f":{run.name}"
+                    comparisons[label] = dict(pair, run=run.name, reference=ref.name)
+                    deltas.append(pair["delta"])
+                if min(deltas) > 0:
+                    winners.add(run.name)
+            winners_by_seed.append(winners)
+        admitted = set()
+        if len(winners_by_seed) >= 2 and all(winners_by_seed):
+            admitted = set.union(*winners_by_seed)
+        evidence[key] = admitted, comparisons
+    return evidence
+
+
+def admitted_c(run, evidence):
+    admitted, _ = evidence.get(order_study(run.cfg), (set(), {}))
+    return run.name in admitted
+
+
+def references(runs, incumbent=None):
+    evidence = order_evidence(runs)
+    eligible = [r for r in runs if r.cfg["candidate"] != "qwen-D"
+                and (r.cfg["candidate"] != "qwen-C" or admitted_c(r, evidence))]
+    result = {}
+    for key, pool in (("best_single", eligible), ("linear", [r for r in eligible if r.cfg["family"] == "linear"])):
+        if pool:
+            result[key] = max(pool, key=lambda r: (r.sample[0], r.name == incumbent))
+    return result
+
+
+def samples(refs):
+    return {key: (run.name, run.sample) for key, run in refs.items()}

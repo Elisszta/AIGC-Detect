@@ -41,6 +41,6 @@ def fit(rows, path, seed):
     atomic(path, lambda tmp: joblib.dump((idf, estimator), tmp))
 
 
-def predict(rows, path):
+def predict(rows, path, size=32):
     idf, estimator = joblib.load(path)
-    return np.vstack([estimator.predict_proba(tfidf(counts(p), idf)) for p in chunks(rows)]) if rows else np.empty((0, 3))
+    return np.vstack([estimator.predict_proba(tfidf(counts(p), idf)) for p in chunks(rows, size)]) if rows else np.empty((0, 3))

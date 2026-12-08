@@ -30,14 +30,42 @@ bash run.sh
 |---|---|
 | `linear` | 固定哈希空间的字符 3–5 元 TF-IDF 和线性分类器 |
 | `xlm-A`、`xlm-B` | XLM-R-base 全参数微调，比较三分类与增加编辑幅度监督 |
+| `xlm-large-A`、`xlm-large-B` | 可选的 XLM-R-large 全参数微调，分别使用 A、B 的监督目标 |
 | `qwen-A` | Qwen3.5-4B-Base 文本主干，NF4 + LoRA，直接三分类 |
 | `qwen-B` | 同一模型，辅助预测成文相对人工原稿的编辑幅度 |
 | `qwen-C` | 在 B 上增加片段对顺序监督。由成文中可定位的锚点，在人工原稿中确定两个窗口的先后 |
 | `qwen-D` | C 的负对照。在类别、推定语种、锚点覆盖率和片段位置相同的训练记录中打乱有效顺序标签 |
 
-训练折内使用原稿构造辅助标签。正式预测只读当前记录的 `text`；`id` 原样传递。零锚点与顺序不确定的片段对跳过辅助损失。所有神经模型按同一规则在成文的四等分区间取窗。开发集按三类 Macro-F1 选单模型。C 需要至少两个种子均胜过同预算的 B 和 D 才参与候选；D 始终只做对照。配对区间按来源簇重采样。语言字段来自训练原稿的启发式分桶，用来诊断，无法判定时列入 unknown。
+训练折内使用原稿构造辅助标签。正式预测只读当前记录的 `text`；`id` 原样传递。零锚点与顺序不确定的片段对跳过辅助损失。默认布局在成文的四等分区间取窗。开发集按三类 Macro-F1 选单模型。每个入选的 C 目录都须以自己的开发预测胜过同配置、同种子的 B 和 D。若同一对照有多个目录，使用开发分数最高者。完整配对至少覆盖两个不同种子，每个完整配对的种子都须有胜出的 C。D 只做负对照，融合和冻结入口均会拒绝它。配对区间按来源簇重采样。语言字段来自训练原稿的启发式分桶，用来诊断，无法判定时列入 unknown。
 
-`work/split.json` 记录数据哈希、分组、语种和来源簇。`work/runs/` 保存各候选的配置、最佳权重、逐条开发概率、混淆矩阵与逐语种分数。`work/comparison.json` 保存同预算的对照结果，`work/winner.json` 指向当前入选模型。具体研究依据见[方法调研和先导实验](research/TRACK1_METHODS.md)。
+`work/split.json` 记录数据哈希、分组、语种和来源簇。`work/runs/` 保存各候选的配置、最佳权重、逐条开发概率、混淆矩阵与逐语种分数。`work/comparison.json` 的 `runs` 保存当前预算的对照，`global_runs` 列出同一切分下所有已验证的实验。`work/winner.json` 指向跨 study 的最优入选单模型。修改 `--save-steps` 会建立独立的神经训练配置。具体研究依据见[方法调研和先导实验](research/TRACK1_METHODS.md)。
+
+### 训练参数与评估口径
+
+`--tokens` 包含特殊 token。`--layout windows`（默认）按每窗上限取四窗。`contiguous` 在单条序列中取开头，`head_tail` 在单条序列中拼接首尾，短文本完整保留。例如以下命令用 384 token 的首尾输入比较 XLM-R-large 的编辑监督配置。
+
+```bash
+bash run.sh run --models xlm-large-B --layout head_tail --tokens 384 --lr 0.00002 --warmup-ratio 0.1 --lr-schedule cosine
+```
+
+默认使用恒定学习率和零预热。Qwen 的 `--lora-rank` 默认 16，alpha 为秩的两倍。`--lora-targets extended` 在原有目标上增加 `in_proj_a`、`in_proj_b`、`in_proj_z`。
+
+开发与盲评报告列出八语及 unknown 的篇数、三类 Macro-F1、HLT 篇数与召回，以及 HWT→HLT、HLT→HWT、HLT→LGT 的误判数。`n=0` 或 `hlt_n=0` 表示相应指标缺少样本，沿用零分母记零的口径。短文和长文采用训练折全体文本字符数的第 25、75 百分位；轻、重润色采用训练折 HLT 对原稿的字符 1–3 元组余弦距离（与编辑辅助头共用，按有效阶数取均值）的相应分位数。切片含边界值。开发报告列出相对可用线性基线及最优入选单模型的 Macro-F1 差值。区间使用相同的 1,000 次来源簇有放回抽样，种子为 41。盲评另报总体 Macro-F1 的 95% 区间。
+
+格式诊断对整份评测集应用 Unicode NFKC，去掉行首 Markdown 列表标记，再将连续空白合并成单个空格。报告的 `slices.format_normalized` 保存变换后的 Macro-F1 和相对原文的标签翻转率。开发集的逐条结果保存在 `dev_format_predictions.json`；折外融合沿用原文各折的温度和权重。旧 run 缺少这份预测时，离线融合使用本机已缓存的权重补算。
+
+### 离线融合与冻结
+
+以下示例中的两个目录请替换为已完成的 run。融合读取现有开发概率，按 ID 对齐。等权平均与校准方案在同一开发集比较。校准默认按来源簇分五折（簇数较少时使用实际簇数），每折只用其余簇拟合每个模型的温度和非负混合权重，目标为多类对数损失。输出包含折分配、逐 ID 折外概率、两种方法的分数，以及相对最强成员和全局入选单模型的配对区间。折外 Macro-F1 较高的校准方案用全开发集重拟合后冻结；平局选择等权平均。
+
+```bash
+bash run.sh ensemble --run-dirs work/runs/RUN_A work/runs/RUN_B --output work/ensemble.json
+bash run.sh freeze --ensemble work/ensemble.json
+bash run.sh blind
+bash run.sh predict --input /path/to/test.json --output work/submission.json
+```
+
+冻结特定单模型可执行 `bash run.sh freeze --run-dir work/runs/RUN_A`。`blind` 也接受相同的选择参数。冻结记录保存代码、依赖锁、切分、模型和分词器版本、权重哈希及推理设置。冻结时一并锁定用于计算差值的各个对照 run、开发预测与权重指纹。重复盲评会核验原始训练文件、切分、来源簇归属、模型及对照指纹。旧格式盲评缓存保留其首次评测的指标和指纹。
 
 ## 已验证的本地成绩
 

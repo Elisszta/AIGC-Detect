@@ -58,14 +58,13 @@ def tiny_models(work, words):
 
 
 def smoke():
-    from unittest.mock import patch
     from track1.experiment import blind, predict_one, train_suite
     torch.set_num_threads(1)
     torch.manual_seed(11)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         words, groups = examples()
-        source, split = work / "groups.json", work / "split.json"
+        source, split = work / "raw/train.json", work / "split.json"
         write(source, groups)
         prepare(source, split)
         models = tiny_models(work, words)
@@ -96,8 +95,7 @@ def smoke():
         fit_neural(folder, cfg, items, validation, rows, tok.pad_token_id, dev)
         expected = read(work / ref["dir"] / "dev_predictions.json")
         assert expected == read(folder / "dev_predictions.json")
-        with patch("track1.experiment.sources", return_value=(source, split)):
-            held_out = blind(work, dev)
+        held_out = blind(work, dev)
         assert blind(work, dev) == held_out and held_out["metrics"]["n"] > 0
         best = read(work / "winner.json")
         first = read(work / best["dir"] / "dev_predictions.json")[0]

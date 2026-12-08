@@ -1,0 +1,143 @@
+"""冻结与复验单模型或融合模型所需的文件、版本和推理设置。"""
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import torch
+
+from track1.data import digest, read, verified_split, write
+from track1.ensemble import predict_ensemble, validate_mix
+from track1.runs import catalog, completed, order_evidence, references, reject_control, require_submission_model, run_path, weight_file
+from track1.train import predict_rows
+
+ROOT = Path(__file__).resolve().parents[1]
+LEGACY = {"run", "weights_sha256", "config_sha256"}
+
+
+def check_lock(saved, actual):
+    if set(saved) == LEGACY:
+        actual = {k: actual.get(k) for k in LEGACY}
+    if saved != actual:
+        raise ValueError("冻结指纹不匹配，请核对模型、切分及推理环境")
+
+
+def member(work, folder, split_hash, single):
+    cfg = read(folder / "config.json")
+    reject_control(cfg)
+    if cfg["split"] != split_hash:
+        raise ValueError("冻结模型与切分指纹不匹配")
+    weight = weight_file(folder, cfg)
+    if not weight.is_file() or not weight.stat().st_size:
+        raise ValueError(f"{folder} 缺少完整权重")
+    result = dict(run=os.path.relpath(folder.resolve(), work.resolve()), weights_sha256=digest(weight),
+                  config_sha256=digest(folder / "config.json"), model=cfg.get("model", "linear"),
+                  model_revision=cfg.get("revision"), tokenizer_revision=cfg.get("revision"))
+    if cfg["family"] == "linear":
+        settings = dict(features="char_tfidf_3_5", batch=1 if single else 32)
+    else:
+        settings = dict(layout=cfg.get("layout", "windows"), tokens=cfg["tokens"], quantized=cfg["quantized"],
+                        batch=1 if single else cfg["batch"], tokenizer=cfg["model"], use_fast=True)
+        base = Path(cfg["model"])
+        if base.is_dir():
+            result["local_base_sha256"] = {p.name: digest(p) for p in sorted(base.iterdir())
+                                           if p.is_file() and p.suffix in (".json", ".safetensors", ".bin", ".model", ".txt")}
+    result["inference"] = dict(settings, input="text", labels=["HWT", "LGT", "HLT"], decision="argmax")
+    return result
+
+
+def reference_fingerprints(work, names, split_hash):
+    members = {}
+    for name in set(names.values()):
+        folder = work / name
+        members[name] = dict(member(work, folder, split_hash, single=False),
+                             dev_sha256=digest(folder / "dev_predictions.json"))
+    return {key: members[name] for key, name in names.items()}
+
+
+def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=False):
+    work = Path(work)
+    lock = work / "freeze.json"
+    saved = read(lock) if lock.exists() else None
+    if (work / "blind.json").exists() and saved is None:
+        raise ValueError("盲评缓存缺少对应的 freeze.json")
+    if run_dir is not None and ensemble is not None:
+        raise ValueError("请指定一个 run 或一份融合方案")
+    split_path = work / "split.json"
+    raw = work / "raw/train.json"
+    split = verified_split(split_path, raw if verify_references and raw.is_file() else None)
+    split_hash = digest(split_path)
+    if ensemble is not None:
+        doc = read(ensemble)
+        spec = doc.get("ensemble", doc)
+    else:
+        spec = saved.get("ensemble") if saved and run_dir is None else None
+    if spec is not None:
+        members = spec["members"]
+        if (spec["version"] != 1 or spec["split_sha256"] != split_hash or len(members) < 2
+                or len({m["run"] for m in members}) != len(members)):
+            raise ValueError("融合成员或切分指纹不一致")
+        validate_mix(spec["weights"], spec["temperatures"], len(members))
+        manifests = []
+        for m in members:
+            folder = run_path(work, m["run"])
+            info = member(work, folder, split_hash, single=True)
+            if (any(m[k] != info[k] for k in LEGACY)
+                    or digest(folder / "dev_predictions.json") != m["dev_sha256"]):
+                raise ValueError(f"融合成员 {folder} 与校准时的指纹不一致")
+            manifests.append(info)
+        target = spec
+        spec_hash = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+        fp = dict(ensemble=spec, ensemble_sha256=spec_hash, members=manifests)
+    else:
+        run = run_dir if run_dir is not None else saved["run"] if saved else read(work / "winner.json")["dir"]
+        target = run_path(work, run)
+        fp = member(work, target, split_hash, single=False)
+    device = device or torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    code = {p.name: digest(p) for p in sorted((ROOT / "track1").glob("*.py"))}
+    code["research/track1_triplet_pilot.py"] = digest(ROOT / "research/track1_triplet_pilot.py")
+    fp.update(version=2, source_sha256=split["source_sha256"], split_sha256=split_hash, uv_lock_sha256=digest(ROOT / "uv.lock"),
+              git_head=subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
+              code_sha256=hashlib.sha256(json.dumps(code, sort_keys=True).encode()).hexdigest(),
+              device=str(device), torch_version=str(torch.__version__),
+              autocast=("bf16" if torch.cuda.is_bf16_supported() else "fp16") if device.type == "cuda" else "off")
+    if saved is not None:
+        if "comparison_references" in saved:
+            refs = saved["comparison_references"]
+            if verify_references:
+                refs = reference_fingerprints(work, {key: info["run"] for key, info in refs.items()}, split_hash)
+            fp["comparison_references"] = refs
+        check_lock(saved, fp)
+    return target, fp
+
+
+def freeze(work, run_dir=None, ensemble=None, device=None):
+    target, fp = frozen(work, run_dir, ensemble, device, verify_references=True)
+    # 已有盲评的旧锁保留其历史字段，不能把当前环境追认为首次盲评环境。
+    lock = work / "freeze.json"
+    if (work / "blind.json").exists():
+        return target, read(lock)
+    if "comparison_references" not in fp:
+        groups = read(work / "split.json")["groups"]
+        dev = [dict(id=f"{gid}/{label}", label=label, cluster=cluster)
+               for gid, (phase, _, cluster) in groups.items() if phase == "dev" for label in range(3)]
+        pool = catalog(work, dev, fp["split_sha256"])
+        selected = [m["run"] for m in fp["members"]] if "ensemble" in fp else [fp["run"]]
+        for name in selected:
+            if name not in pool:
+                pool[name] = completed(work, work / name, dev, fp["split_sha256"])
+        evidence = order_evidence(pool.values())
+        for name in selected:
+            require_submission_model(pool[name], evidence)
+        winner = work / "winner.json"
+        refs = references(list(pool.values()), read(winner)["dir"] if winner.exists() else None)
+        fp["comparison_references"] = reference_fingerprints(work, {k: r.name for k, r in refs.items()}, fp["split_sha256"])
+        write(lock, fp)
+    return target, fp
+
+
+def predict_target(work, target, rows, device):
+    if isinstance(target, dict):
+        return predict_ensemble(work, target, rows, device)
+    return predict_rows(target, rows, device)
