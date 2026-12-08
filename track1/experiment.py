@@ -25,7 +25,8 @@ def sources(work):
     return raw, split
 
 
-SWEEP_DEFAULTS = dict(layout="windows", warmup_ratio=0., lr_schedule="constant", lora_rank=16, lora_targets="default")
+SWEEP_DEFAULTS = dict(layout="windows", warmup_ratio=0., lr_schedule="constant", lora_rank=None, lora_targets="default",
+                      grad_checkpointing=False, edit_target="ngram3")
 
 
 def run_config(name, seed, study, args, models):
@@ -40,7 +41,13 @@ def run_config(name, seed, study, args, models):
                    save_steps=args.save_steps, quantized=study["quantized"] and family == "qwen",
                    lr=getattr(args, "lr", None) or (1e-4 if family == "qwen" else 2e-5))
         # 显式使用默认参数时也能命中原版配置和断点哈希。
-        cfg.update({k: study[k] for k in SWEEP_DEFAULTS if k in study and (family == "qwen" or not k.startswith("lora"))})
+        for key, default in SWEEP_DEFAULTS.items():
+            value = study.get(key, getattr(args, key, default))
+            if value == default or (key == "lora_targets" and family != "qwen"):
+                continue
+            if key == "lora_rank" and (family not in ("bge-m3", "qwen") or (family == "qwen" and value == 16)):
+                continue
+            cfg[key] = value
     return cfg
 
 
@@ -90,7 +97,7 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
 
     active = [r for r in runs.values() if matches(r)]
     select(work, study, active, runs, dev_rows, slices)
-    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen"):
+    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen", "bge-m3", "mdeberta"):
         variants = [name for name in args.models if (name.rpartition("-")[0] or name) == family]
         if not variants:
             continue

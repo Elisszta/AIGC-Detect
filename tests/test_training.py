@@ -75,6 +75,21 @@ class Training(unittest.TestCase):
                              {"in_proj_a", "in_proj_b", "in_proj_z"} if mode == "extended" else set())
             self.assertTrue(all(v.shape[0] == rank for k, v in params.items() if ".lora_A." in k))
 
+    def test_grad_checkpointing_existing_backbones(self):
+        for family in ("xlm", "xlm-large", "qwen"):
+            with self.subTest(family=family):
+                cfg = self.config(family)
+                self.assertFalse(Detector(cfg, CPU).core.is_gradient_checkpointing)
+                model = Detector(dict(cfg, grad_checkpointing=True), CPU)
+                self.assertFalse(model.core.config.use_cache)
+                layers = [m for m in model.core.modules() if getattr(m, "gradient_checkpointing", False)]
+                self.assertTrue(layers)
+                self.assertTrue(all(m._gradient_checkpointing_func.keywords["use_reentrant"] is False for m in layers))
+                seq = torch.ones((4, 6), dtype=torch.long)
+                model(seq, torch.ones_like(seq))[0].sum().backward()
+                gradients = [p.grad for p in model.core.parameters() if p.grad is not None]
+                self.assertTrue(any(torch.count_nonzero(grad) for grad in gradients))
+
     def test_sweep_flags_and_legacy_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             def parse(flags):

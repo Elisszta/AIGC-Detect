@@ -31,7 +31,8 @@ def main():
         if name != "smoke":
             cmd.add_argument("--work", type=Path, default=Path("work"))
         if name == "run":
-            cmd.add_argument("--models", nargs="+", choices=[*CANDIDATES, "xlm-large-A", "xlm-large-B", *lexical.CANDIDATES],
+            cmd.add_argument("--models", nargs="+", choices=[*CANDIDATES, "xlm-large-A", "xlm-large-B", "bge-m3-A",
+                             "bge-m3-B", "mdeberta-A", "mdeberta-B", *lexical.CANDIDATES],
                              default=CANDIDATES)
             cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
             for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):
@@ -40,8 +41,11 @@ def main():
             cmd.add_argument("--lr", type=float)
             cmd.add_argument("--warmup-ratio", type=float, default=0.)
             cmd.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant")
-            cmd.add_argument("--lora-rank", type=positive, default=16)
+            cmd.add_argument("--lora-rank", type=positive, help="Qwen 默认秩 16，BGE-M3 默认全量微调")
             cmd.add_argument("--lora-targets", choices=["default", "extended"], default="default")
+            cmd.add_argument("--grad-checkpointing", action="store_true", help="对神经网络主干启用非重入梯度检查点")
+            cmd.add_argument("--edit-target", choices=["ngram3", "multiscale"], default="ngram3",
+                             help="改写监督使用字符 1–3 元组等权距离或 1–7 元组按阶数加权距离")
         if name in ("freeze", "blind"):
             choice = cmd.add_mutually_exclusive_group()
             choice.add_argument("--run-dir", type=Path)

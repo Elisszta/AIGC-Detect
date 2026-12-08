@@ -10,12 +10,12 @@ import joblib
 import numpy as np
 import torch
 from sklearn.linear_model import SGDClassifier
-from transformers import XLMRobertaConfig, XLMRobertaModel
+from transformers import AutoConfig, DebertaV2Config, DebertaV2Model, XLMRobertaConfig, XLMRobertaModel
 
 from track1 import lexical, linear
 from track1.data import digest, read
 from track1.evaluation import bootstrap, difference
-from track1.network import MODELS
+from track1.network import MODELS, bge_lora
 
 
 def run_path(work, value):
@@ -32,21 +32,29 @@ def weight_file(folder, cfg):
     return folder / "best.pt"
 
 
-def verify_xlm_backbone(state, cfg, hidden):
-    if (cfg["model"], cfg["revision"]) == MODELS[cfg["family"]]:
-        # 两个固定发布版本的参数维度；离线校准机器无需另行下载底座配置。
-        width, layers, heads = (768, 12, 12) if cfg["family"] == "xlm" else (1024, 24, 16)
+def verify_encoder_backbone(state, cfg, hidden):
+    family = cfg["family"]
+    # 固定发布版本的参数维度，离线校准机器无需下载底座。
+    if (cfg["model"], cfg["revision"]) != MODELS[family]:
+        config = AutoConfig.from_pretrained(cfg["model"], revision=cfg["revision"], local_files_only=True)
+    elif family == "mdeberta":
+        config = DebertaV2Config(hidden_size=768, num_hidden_layers=12, num_attention_heads=12, intermediate_size=3072,
+                                 vocab_size=251000, relative_attention=True, position_buckets=256, share_att_key=True,
+                                 norm_rel_ebd="layer_norm", pos_att_type=["p2c", "c2p"], position_biased_input=False)
+    else:
+        width, layers, heads = (768, 12, 12) if family == "xlm" else (1024, 24, 16)
         config = XLMRobertaConfig(hidden_size=width, num_hidden_layers=layers, num_attention_heads=heads,
                                   intermediate_size=4*width, vocab_size=250002, type_vocab_size=1,
-                                  max_position_embeddings=514)
-    else:
-        config = XLMRobertaConfig.from_pretrained(cfg["model"], revision=cfg["revision"], local_files_only=True)
+                                  max_position_embeddings=8194 if family == "bge-m3" else 514)
     with torch.device("meta"):
-        backbone = XLMRobertaModel(config, add_pooling_layer=False)
-    expected = {f"core.{k}": v.shape for k, v in backbone.named_parameters()}
+        backbone = DebertaV2Model(config) if family == "mdeberta" else XLMRobertaModel(config, add_pooling_layer=False)
+        if family == "bge-m3" and cfg.get("lora_rank"):
+            backbone = bge_lora(backbone, cfg["lora_rank"])
+    expected = {f"core.{k}": v.shape for k, v in backbone.named_parameters() if v.requires_grad}
     actual = {k: v.shape for k, v in state.items() if k.startswith("core.")}
     if config.hidden_size != hidden or actual != expected:
-        raise ValueError("XLM-R 底座参数名或形状与模型配置不一致")
+        architecture = "DeBERTa-v2" if family == "mdeberta" else "XLM-R"
+        raise ValueError(f"{architecture} 底座参数名或形状与模型配置不一致")
 
 
 def verify_weights(path, cfg, recorded_hash=None):
@@ -81,6 +89,8 @@ def verify_weights(path, cfg, recorded_hash=None):
                       "pair.0.weight": (64, 256), "pair.0.bias": (64,), "pair.2.weight": (1, 64), "pair.2.bias": (1,)}
             if any(tuple(state[k].shape) != shape for k, shape in shapes.items()):
                 raise ValueError("检测头参数形状无效")
+            if cfg["family"] in ("bge-m3", "mdeberta") and {k for k in state if not k.startswith("core.")} != shapes.keys():
+                raise ValueError("检测头参数名与模型配置不一致")
             if cfg["family"] == "qwen":
                 rank = cfg.get("lora_rank", 16)
                 adapters = {k for k in state if k.startswith("core.") and ".lora_A." in k}
@@ -88,7 +98,7 @@ def verify_weights(path, cfg, recorded_hash=None):
                                        or state[k.replace(".lora_A.", ".lora_B.")].shape[1] != rank for k in adapters):
                     raise ValueError("Qwen LoRA 参数无效")
             else:
-                verify_xlm_backbone(state, cfg, hidden)
+                verify_encoder_backbone(state, cfg, hidden)
     except Exception as exc:
         raise ValueError(f"{path} 的权重文件无法用于该模型：{exc}") from exc
 
@@ -123,8 +133,9 @@ def completed(work, folder, rows, split_hash):
     if cfg["split"] != split_hash:
         raise ValueError(f"{folder} 与评测切分不匹配")
     family, _, variant = cfg["candidate"].rpartition("-")
-    if (cfg["family"] not in {"linear", "lexical", "xlm", "xlm-large", "qwen"}
+    if (cfg["family"] not in {"linear", "lexical", *MODELS}
             or cfg["family"] != (family or cfg["candidate"])
+            or (cfg["family"] in ("bge-m3", "mdeberta") and variant not in ("A", "B"))
             or (cfg["family"] == "lexical" and cfg["candidate"] not in lexical.CANDIDATES)
             or type(cfg["seed"]) is not int or (family and cfg.get("variant") != variant)):
         raise ValueError(f"{folder} 的模型配置与候选名不一致")

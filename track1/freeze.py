@@ -11,7 +11,7 @@ from track1 import lexical
 from track1.data import digest, read, verified_split, write
 from track1.ensemble import predict_ensemble, validate_mix
 from track1.runs import catalog, completed, order_evidence, references, reject_control, require_submission_model, run_path, weight_file
-from track1.train import predict_rows
+from track1.train import inference_batch, predict_rows
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = {"run", "weights_sha256", "config_sha256"}
@@ -42,7 +42,11 @@ def member(work, folder, split_hash, single):
                         style_weight=lexical.STYLE_WEIGHT if cfg["candidate"] == "lexical-style" else 0.)
     else:
         settings = dict(layout=cfg.get("layout", "windows"), tokens=cfg["tokens"], quantized=cfg["quantized"],
-                        batch=1 if single else cfg["batch"], tokenizer=cfg["model"], use_fast=True)
+                        batch=inference_batch(cfg, single), tokenizer=cfg["model"])
+        if cfg["family"] == "mdeberta":
+            settings["tokenizer_file_order"] = ["spm.model", "tokenizer.json"]
+        else:
+            settings["use_fast"] = True
         base = Path(cfg["model"])
         if base.is_dir():
             result["local_base_sha256"] = {p.name: digest(p) for p in sorted(base.iterdir())

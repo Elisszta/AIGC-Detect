@@ -36,6 +36,11 @@ def amp(device):
     return torch.autocast(device.type, dtype=dtype, enabled=device.type == "cuda")
 
 
+def inference_batch(cfg, single=False):
+    # 固定单篇形状，让新底座在开发、盲评和提交时逐位复现同一篇的概率。
+    return 1 if single or cfg["family"] in ("bge-m3", "mdeberta") else cfg["batch"]
+
+
 @torch.inference_mode()
 def score(model, items, pad, device, size):
     model.eval()
@@ -92,6 +97,7 @@ def step_lr(cfg, step, total):
 
 def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, slices=None, references=None):
     seed, size, accum = cfg["seed"], cfg["batch"], cfg["accum"]
+    eval_size = inference_batch(cfg)
     torch.manual_seed(seed)
     model = Detector(cfg, device)
     opt = torch.optim.AdamW((v for v in model.parameters() if v.requires_grad), lr=cfg["lr"])
@@ -170,7 +176,7 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, sli
                 print(f"{folder.name} 轮 {epoch + 1} 篇 {offset}/{len(items)} 更新 {updates}", flush=True)
             if updates == stop_at:
                 return
-        probs = score(model, dev, pad, device, size)
+        probs = score(model, dev, pad, device, eval_size)
         value = metrics(dev_rows, probs)["macro_f1"]
         if value > best:
             best = value
@@ -186,9 +192,9 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, sli
                                         peak_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0))
     def score_normalized(rows):
         normalized = encode(tokenizer(cfg), rows, cfg, supervised=False)
-        return score(model, normalized, pad, device, size)
+        return score(model, normalized, pad, device, eval_size)
 
-    report(folder, dev_rows, score(model, dev, pad, device, size), slices, references, score_normalized)
+    report(folder, dev_rows, score(model, dev, pad, device, eval_size), slices, references, score_normalized)
     resume.unlink(missing_ok=True)
 
 
@@ -206,5 +212,5 @@ def predict_rows(folder, rows, device, *, single=False, local_files_only=False):
     restore(model, torch.load(folder / "best.pt", map_location="cpu", weights_only=True))
     result = []
     for part in linear.chunks(rows, 128):
-        result.extend(score(model, encode(tok, part, cfg, supervised=False), pad, device, 1 if single else cfg["batch"]))
+        result.extend(score(model, encode(tok, part, cfg, supervised=False), pad, device, inference_batch(cfg, single)))
     return np.array(result).reshape(-1, 3)

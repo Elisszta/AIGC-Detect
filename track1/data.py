@@ -108,16 +108,20 @@ def normalize(s):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s).casefold()).strip()
 
 
-def extent(h, x):
-    # HWT 和 LGT 使用端点，HLT 用字符一到三元组余弦距离估计改动程度。
-    values = []
-    for n in (1, 2, 3):
+def extent(h, x, target="ngram3"):
+    # multiscale 按字符 n-gram 的阶数加权，短文本只在两侧都存在的阶数上归一化。
+    orders = {"ngram3": range(1, 4), "multiscale": range(1, 8)}[target]
+    values, weights = [], []
+    for n in orders:
         a = Counter(h[i:i + n] for i in range(len(h) - n + 1))
         b = Counter(x[i:i + n] for i in range(len(x) - n + 1))
         denom = (sum(v*v for v in a.values()) * sum(v*v for v in b.values())) ** .5
         if denom:
             values.append(sum(v * b[k] for k, v in a.items()) / denom)
-    return 1 - np.mean(values) if values else -1.
+            weights.append(n)
+    if not values:
+        return -1.
+    return 1 - (np.average(values, weights=weights) if target == "multiscale" else np.mean(values))
 
 
 def pilot_group(gid):
