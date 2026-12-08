@@ -1,6 +1,6 @@
 # AIGCTrustDetect Track 1 campaign ledger
 
-Snapshot: **2026-12-08, Asia/Shanghai**. Internal acceptance index for [TRACK1_GOAL.md](../TRACK1_GOAL.md#最终验收). The best verified single system is **lexical-style, 0.94801 dev Macro-F1**. The two-member calibrated blend scores **0.95256** and is the candidate for a second-seed check. Official results and the one-time frozen blind evaluation are pending.
+Snapshot: **2026-12-08, Asia/Shanghai**. The best verified single system is **lexical-style, 0.94801 dev Macro-F1**. The three-member OOF blend scores **0.95380**. With class bias it reaches **0.95462 on full dev** and **0.95470 on the near-duplicate-filtered dev set**, the highest verified point estimates and a candidate for a second-seed check. Official results and the one-time frozen blind evaluation are pending. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Mac calibration and blend report](/tmp/mac-xlmb-blend.md)
 
 ## Data and split
 
@@ -38,13 +38,34 @@ The independent audit applied macOS NaturalLanguage to head, middle, and tail te
 | `1ea49fa561245701b74a92a19b7ead71d115999d` | Cross-run candidate selection, full slice reports, offline calibration, and long-document settings |
 | `2214d98eaf5e8efb51940b0bbd680ee2f93ae9b4` | Full-document lexical and style candidates with artifact integrity checks |
 | `3892e229b3e740c248414b475476dc23b547cca8` | BGE-M3, mDeBERTa, gradient checkpointing, and multiscale edit supervision |
+| `6b4e1666510bd6485facfedb3339fdf517d8833a` | Campaign ledger and system-paper draft. This clean checkout also served as the Wave 2 probe and launch baseline. |
 
-- **`check-gpu` PASS** on WSL2, **NVIDIA GeForce RTX 3080 Ti**, 12.0 GiB, CUDA 12.8. The real Qwen3.5-4B-Base NF4/LoRA check ran three optimization steps and resumed from a saved checkpoint. Resume peak **4.90 GiB**, total check runtime **16.4 s**, including base model load. The check used four windows of up to 96 tokens. The raw record is `gpu:~/AIGC-Detect/work/run_live.log`, lines 170–187. Long-context GPU capacity and throughput are pending. [GPU check scope and estimates](/tmp/mac-blend-strategy.md) · [Run instructions](../README.md)
+- **`check-gpu` PASS** on WSL2, **NVIDIA GeForce RTX 3080 Ti**, 12.0 GiB, CUDA 12.8. The real Qwen3.5-4B-Base NF4/LoRA check ran three optimization steps and resumed from a saved checkpoint. Resume peak **4.90 GiB**, total check runtime **16.4 s**, including base model load. The check used four windows of up to 96 tokens. The raw record is `gpu:~/AIGC-Detect/work/run_live.log`, lines 170–187. [GPU check scope and estimates](/tmp/mac-blend-strategy.md) · [Run instructions](../README.md)
 - CPU regression evidence at the latest backbone change comprises 42 passing unit tests and 11 smoke runs, including synthetic checkpoint recovery. Archived local mock prediction files and smoke logs provide an earlier replay reference. [Backbone acceptance](/tmp/codex-long-backbones.md) · [CPU smoke log](../work/locked-smoke.log) · [Mock output](../work/mock-submission.json) · [Reordered mock output](../work/mock-submission-shuffled.json)
+
+### Qwen-A throughput and CUDA recovery
+
+- `qwen-A-41-94769262b0e9` used **Qwen3.5-4B-Base NF4/LoRA** on the RTX 3080 Ti at `3fa497c`, batch 1, accumulation 8 and 96 tokens per window. Steps 1 and 5 both logged **0.14 docs/s**, at 52 and 53 effective tokens/s. The step-5 rate projects **91.44 hours per epoch** for 46,086 documents, excluding setup, checkpoint writes and dev evaluation. The run used the PyTorch implementation because `fla` and `causal_conv1d` were absent. A separate GPU compute process was active. Peak device-wide VRAM was **10,157 MiB (9.92 GiB)** of 12,288 MiB. The run exited before writing allocator peak statistics. The 18:33:19 +08:00 report `gpu:/tmp/gpu-xlmB-qwenA-report.md` indexes `work/run_live.log` and the sampled VRAM CSV.
+- The original attempt exited with status 1 at **18:27:47 +08:00** before its first checkpoint after `torch.AcceleratorError: CUDA error: unknown error` during backward. The asynchronous error surfaced during LoRA gradient-checkpoint recomputation and CUDA RNG restoration, with the initiating operation undetermined. An offline retry reused the saved linear and XLM results and was stopped during Qwen setup at **18:32:02 +08:00**, status 143. A fresh PyTorch 2.8.0+cu128 process passed the **CUDA health check** at **18:32:21 +08:00**, detecting the GPU, adding tensors and synchronizing successfully. The separate compute process remained active. See `gpu:/tmp/gpu-xlmB-qwenA-report.md`.
+
+### Wave 2 CUDA micro-probes and launch
+
+On **`6b4e166`**, seven long-backbone tests passed in 8.505 s and the offline production trainer probed the first 80 shuffled seed-41 training documents. The settings were batch 1, accumulation 8, gradient checkpointing, multiscale edit targets, 6% warmup and cosine scheduling. BGE-M3 used contiguous layout, LoRA rank 16 and LR 1e-4. XLM-R large and mDeBERTa used head-tail layout and LR 1.5e-5 and 2e-5, respectively. The separate compute process was active on the RTX 3080 Ti during the probes. See `gpu:/tmp/gpu-wave2-launch.md`, recorded at 18:46:22 +08:00.
+
+| Setup | 10-step result | Peak allocated GiB | Peak reserved GiB | Min. free GiB | Docs/s | Effective tokens/s | Hours/epoch | Hours/2 epochs | At token cap / 80 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bge-m3-B-1024` | Passed | 1.377 | 1.445 | 7.61 | 2.982 | 2,131 | 4.29 | 8.59 | 18/80 |
+| `bge-m3-B-1536` | Passed | 1.480 | 1.576 | 7.42 | 2.968 | 2,220 | 4.31 | 8.63 | 2/80 |
+| `xlm-large-B-512` | Full fine-tuning CUDA OOM at first AdamW state allocation | 6.424 | 6.459 | 3.00 | — | — | — | — | 57/80 |
+| `mdeberta-B-512` | Passed | 5.223 | 5.412 | 3.64 | 5.069 | 2,524 | 2.53 | 5.05 | 64/80 |
+
+The BGE-M3 median was 685.5 effective tokens per document at either cap. Only **2/80** hit the 1,536-token cap, the probe's truncation indicator. Peak allocated and reserved memory are PyTorch high-water marks. Minimum free memory is device-wide, sampled every 250 ms. The OOM row covers the partial attempt. Epoch estimates extrapolate through the synchronized tenth update to 46,086 documents and exclude initialization, production checkpoint writes and dev evaluation. Probe artifacts are under `gpu:/tmp/gpu-probe-lztWt2T5`.
+
+**`mdeberta-B-41-7a7abfc7299b` was active** at the 18:46:22 +08:00 report. It started at **18:42:00 +08:00** for **2 epochs**, seed 41, 512-token head-tail layout and the probe training settings. It was the fastest passing fallback with at least 1.2 GiB headroom. The BGE-M3 probes fell short of the combined launch criteria. Step 1 logged 2.31 docs/s and 1,109 effective tokens/s, and step 5 logged 4.81 docs/s and 2,376 effective tokens/s. The step-5 device snapshot showed 7,437 MiB used, 4,648 MiB free and 34% utilization. The run directory is `gpu:~/AIGC-Detect/work/runs/mdeberta-B-41-7a7abfc7299b/`. The log is `work/run_wave2.log` and the PID file is `work/run_wave2.pid`. The detached wrapper was 597044 and the training worker was 597053. See `gpu:/tmp/gpu-wave2-launch.md`.
 
 ## Verified development experiments
 
-The full-dev comparison uses **5,757 texts / 1,887 source clusters**, seed **41**, and the same split fingerprint for every entry. Macro-F1 averages HWT, LGT, and HLT F1. Paired 95% intervals compare each run with **lexical-style** using **1,000 paired source-cluster bootstrap draws**, seed 41. Base classifiers were fitted on train. In the Mac blend study, five dev folds are grouped by source cluster. Temperatures and nonnegative weights minimize multiclass log loss on four folds, and the fifth fold supplies the predictions. The intervals condition on the saved predictions and one training seed. The comparison was used for development selection. [Run comparison](../work/comparison.json) · [Blend study](/tmp/mac-blend-strategy.md) · [Exact stored blend metrics and intervals](/tmp/mac-blend-study-results.json)
+The initial full-dev comparison uses **5,757 texts / 1,887 source clusters**, seed **41**, and the same split fingerprint for every entry. Macro-F1 averages HWT, LGT, and HLT F1. Paired 95% intervals compare each run with **lexical-style** using **1,000 paired source-cluster bootstrap draws**, seed 41. Base classifiers were fitted on train. In the Mac blend study, five dev folds are grouped by source cluster. Temperatures and nonnegative weights minimize multiclass log loss on four folds, and the fifth fold supplies the predictions. The intervals condition on the saved predictions and one training seed. The comparison was used for development selection. [Run comparison](../work/comparison.json) · [Blend study](/tmp/mac-blend-strategy.md) · [Exact stored blend metrics and intervals](/tmp/mac-blend-study-results.json)
 
 | Candidate | Macro-F1 | HWT F1 | LGT F1 | HLT F1 | Δ vs lexical-style | Paired 95% CI |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -67,7 +88,35 @@ The full-dev comparison uses **5,757 texts / 1,887 source clusters**, seed **41*
 | lexical-style | 0.90776 | 91 | 130 | 47 |
 | lexical-style + xlm-A, OOF | 0.91506 | 84 | 124 | 39 |
 
-Adding linear to the two-member calibrated blend yields **+0.00034**, with paired 95% CI **[−0.00088, +0.00173]** against the two-member blend. The two-member blend corrects 40 lexical-style errors and adds 14, improving zh from **0.90807 to 0.92376**. The three-member equal-weight blend gives the highest zh point estimate, **0.93193**. Recheck the two-member blend on another seed before final selection. If selected under the current CLI protocol, refit one calibrator on full dev and record its fingerprint before opening blind. [Blend study and fold fits](/tmp/mac-blend-strategy.md) · [Freeze procedure](../README.md#离线融合与冻结)
+Adding linear to the two-member calibrated blend yields **+0.00034**, with paired 95% CI **[−0.00088, +0.00173]** against the two-member blend. The two-member blend corrects 40 lexical-style errors and adds 14, improving zh from **0.90807 to 0.92376**. The equal-weight blend with linear gave the highest zh point estimate in this comparison, **0.93193**. Under the current CLI protocol, refit the selected calibrator on full dev and record its fingerprint before opening blind. [Blend study and fold fits](/tmp/mac-blend-strategy.md) · [Freeze procedure](../README.md#离线融合与冻结)
+
+### xlm-B calibration and three-member OOF blends
+
+**L** is lexical-style, **A** is xlm-A and **B** is xlm-B. This comparison aligned 5,757 dev IDs and merged the audited within-dev near-copy components into 1,883 groups before a new seed-41 five-fold `GroupKFold`. The archived L+A score replays its saved fold fits. The clean diagnostic drops 19 audited triplets and refits on folds of the remaining 5,700 texts in 1,867 groups. The base predictions use the original training fold. All new calibrators were fitted out of fold by minimizing multiclass negative log loss (NLL). The bias variants add class-specific log offsets with the HLT offset fixed at zero. B had weight 0.12–0.16 in the biased three-member blend. Intervals below use **20,000 paired source-cluster bootstrap draws** with seed 41 and condition on the seed-41 predictions. The blind set stayed sealed. [Calibration report](/tmp/mac-xlmb-blend.md) · [Exact results and fold fits](/tmp/mac-xlmb-blend-results.json) · [OOF arrays](/tmp/mac-xlmb-blend-oof.npz)
+
+| System | Full dev Macro-F1 | HWT F1 | LGT F1 | HLT F1 | HLT recall | Full NLL | Clean Macro-F1 | Clean NLL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| L | 0.94801 | 0.93950 | 0.98014 | 0.92438 | 0.90776 | 0.20917 | 0.94749 | 0.21073 |
+| A, raw | 0.92357 | 0.90081 | 0.97705 | 0.89284 | 0.90307 | 0.23366 | 0.92280 | 0.23592 |
+| B, raw | **0.90750** | 0.85673 | **0.98909** | 0.87669 | **0.96144** | 0.28056 | 0.90656 | 0.28324 |
+| A + bias, OOF | 0.93456 | 0.91265 | 0.98600 | 0.90505 | 0.90151 | 0.18464 | 0.93426 | 0.18653 |
+| B + bias, OOF | **0.93760** | 0.91461 | 0.99038 | 0.90782 | 0.91089 | 0.17781 | 0.93717 | 0.17924 |
+| L+A, archived OOF | 0.95256 | 0.94288 | 0.98348 | 0.93132 | 0.91506 | 0.13452 | — | — |
+| L+A, OOF | 0.95291 | 0.94337 | 0.98348 | 0.93188 | 0.91610 | 0.13714 | 0.95207 | 0.13585 |
+| L+A + bias, OOF | 0.95310 | 0.94251 | 0.98590 | 0.93088 | 0.92288 | 0.12819 | 0.95315 | 0.12985 |
+| L+A+B, OOF | **0.95380** | 0.94352 | 0.98476 | 0.93312 | 0.91975 | 0.13056 | 0.95282 | 0.13227 |
+| L+A+B + bias, OOF | **0.95462** | 0.94399 | 0.98722 | 0.93266 | 0.92027 | 0.12523 | **0.95470** | 0.12707 |
+
+| Macro-F1 comparison | Full dev Δ [paired 95% CI] | Clean dev Δ [paired 95% CI] |
+| --- | ---: | ---: |
+| Calibrated B vs calibrated A | +0.00304 [−0.00234, +0.00839] | +0.00291 [−0.00245, +0.00832] |
+| L+A+B vs L | +0.00579 [+0.00264, +0.00911] | +0.00533 [+0.00233, +0.00861] |
+| L+A+B vs same-fold L+A | +0.00089 [−0.00069, +0.00261] | +0.00074 [−0.00085, +0.00235] |
+| L+A+B + bias vs L | +0.00662 [+0.00278, +0.01065] | **+0.00722** [+0.00352, +0.01121] |
+| L+A+B + bias vs same-fold L+A | +0.00171 [−0.00109, +0.00451] | +0.00263 [−0.00006, +0.00542] |
+| L+A+B + bias vs L+A+B | +0.00082 [−0.00192, +0.00347] | +0.00189 [−0.00091, +0.00459] |
+
+Raw B reached **96.14% HLT recall**, 5.84 percentage points above raw A. Calibrating B reduced HWT→HLT errors **430 → 169** (zh **105 → 42**), increased HLT→HWT **56 → 153**, and left HLT→LGT at **18**. B led calibrated A overall, while A led in zh (**0.93423 vs 0.93027**). Adding bias to L+A+B lowered HLT→LGT **36 → 19** and HWT→HLT **88 → 78**, increased HLT→HWT **118 → 134**, and lowered light-HLT recall **0.81897 → 0.80819** (clean **0.81779 → 0.80694**). The biased blend reached zh Macro-F1 **0.92831** on full dev and **0.92728** on clean dev. The bias gain interval spans zero on both populations. Keep the existing calibration as the default and carry the bias variant into the second-seed comparison. [Per-language, length, edit-slice and confusion results](/tmp/mac-xlmb-blend.md)
 
 ### Run artifacts
 
@@ -77,6 +126,7 @@ Adding linear to the two-member calibrated blend yields **+0.00034**, with paire
 | lexical | Seed 41, full-document character 2–6-grams and Unicode word 1–2-grams, TF-IDF and multinomial logistic regression. [Run directory](../work/runs/lexical-41-c3e5b2da7f50/) |
 | lexical-style | Seed 41, lexical and 110-feature style gradient boosting, mixed at 0.65 / 0.35 in probability space. [Run directory](../work/runs/lexical-style-41-e7700b22b24d/) · [Local single-model winner](../work/winner.json) |
 | xlm-A | `gpu:~/AIGC-Detect/work/runs/xlm-A-41-8322a75febef/` holds `best.pt` and dev artifacts. Seed 41, XLM-R-base revision `e73636d4f797dec63c3081bb6ed5c7b0bb3f2089`, one epoch, four × 96-token windows, batch 1, accumulation 8, LR 2e-5. Runtime 3,336.09 s, peak 5,568,978,432 bytes. The dev predictions SHA-256 matches the GPU copy. [Config](/tmp/xlmA_config.json) · [Metrics](/tmp/xlmA_metrics.json) · [Runtime](/tmp/xlmA_runtime.json) · [Probabilities](/tmp/xlmA_dev_probs.json) |
+| xlm-B | `gpu:~/AIGC-Detect/work/runs/xlm-B-41-84b76c4e3fd7/` completed on `3fa497c` with 5,761 optimizer updates and 5,757 dev predictions. Seed 41, same XLM-R-base revision, variant B edit supervision, one epoch, 96 tokens per window, batch 1, accumulation 8, LR 2e-5. End-to-end wall time 1:22:58.9, pipeline runtime 4,806.72 s through first dev evaluation, peak allocated 5.187 GiB (5,568,988,672 bytes). Mac and GPU SHA-256 values matched for the A/B probabilities and B metrics. GPU report: `gpu:/tmp/gpu-xlmB-qwenA-report.md`. [Config](/tmp/xlmB_config.json) · [Metrics](/tmp/xlmB_metrics.json) · [Probabilities](/tmp/xlmB_dev_probs.json) |
 | OOF blend | Aligned 5,757 unique dev IDs across all members. The xlm-A weight varies from 0.249 to 0.289 in the two-member calibrator. [Replay script](/tmp/mac_blend_study.py) · [Results and fold weights](/tmp/mac-blend-study-results.json) |
 
 ### Development language slices
@@ -95,9 +145,23 @@ Values are **Macro-F1 / HLT recall**. Language is the original's heuristic bucke
 | zh | 960 | 0.81562 / 0.69688 | 0.92030 / 0.89687 | 0.89750 / 0.85313 | 0.90807 / 0.86562 | 0.92376 / 0.88750 |
 | unknown | 6 | 0.82222 / 1.00000 | 0.82222 / 1.00000 | 1.00000 / 1.00000 | 0.82222 / 1.00000 | 0.82222 / 1.00000 |
 
+The updated full-dev slice table uses Macro-F1, with HLT recall also shown for raw B. See the first table for group sizes. [Mac calibration and blend slices](/tmp/mac-xlmb-blend.md) and `gpu:/tmp/gpu-xlmB-qwenA-report.md`.
+
+| Proxy | B, raw Macro-F1 / HLT recall | A + bias | B + bias | L+A | L+A + bias | L+A+B | L+A+B + bias |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ar | 0.91687 / 0.94704 | 0.94281 | 0.93661 | 0.96033 | 0.96053 | 0.95929 | 0.95949 |
+| de | 0.91171 / 0.93417 | 0.92212 | 0.91930 | 0.94129 | 0.94139 | 0.94024 | 0.94032 |
+| en | 0.94651 / 0.97125 | 0.95738 | 0.96367 | 0.96687 | 0.96908 | 0.96794 | 0.97119 |
+| es | — | — | — | — | — | — | — |
+| fr | 0.91355 / 0.97492 | 0.93508 | 0.94152 | 0.96113 | 0.96233 | 0.96643 | 0.96332 |
+| pt | 0.88331 / 0.97840 | 0.91533 | 0.93419 | 0.96287 | 0.96401 | 0.96287 | 0.96503 |
+| ru | 1.00000 / 1.00000 | 1.00000 | 1.00000 | 1.00000 | 1.00000 | 1.00000 | 1.00000 |
+| zh | 0.87271 / 0.96250 | 0.93423 | 0.93027 | 0.92585 | 0.92216 | 0.92599 | 0.92831 |
+| unknown | 0.82222 / 1.00000 | 1.00000 | 1.00000 | 0.82222 | 0.82222 | 1.00000 | 1.00000 |
+
 ### Development length, edit, and format slices
 
-Short and long use training character quartiles **≤1,682** and **≥3,108**. Light and heavy use HLT-to-original cosine-distance quartiles **≤0.024470** and **≥0.087150** on normalized character 1–3-gram counts. The edit slices contain HLT only. Format-normalized results use the full dev set and fixed weights after NFKC, removal of recognized list prefixes, and whitespace collapse. The transform changed 1,673 inputs in the audit and does not depend on class labels. [Local run metrics](../work/runs/) · [Lexical audit](/tmp/codex-error-lexical.md) · [Blend slices](/tmp/mac-blend-study-results.json)
+Short and long use training character quartiles **≤1,682** and **≥3,108**. Light and heavy use HLT-to-original cosine-distance quartiles **≤0.024470** and **≥0.087150** on normalized character 1–3-gram counts. The edit slices contain HLT only. Format-normalized results use the full dev set and fixed weights after NFKC, removal of recognized list prefixes, and whitespace collapse. The transform changed 1,673 inputs in the audit and does not depend on class labels. [Local run metrics](../work/runs/) · [Lexical audit](/tmp/codex-error-lexical.md) · [Initial blend slices](/tmp/mac-blend-study-results.json) · [Updated blend slices](/tmp/mac-xlmb-blend.md)
 
 | Candidate | Short (1,464) Macro-F1 / HLT recall | Long (1,520) Macro-F1 / HLT recall | Light (464) HLT F1 / recall | Heavy (468) HLT F1 / recall | Normalized Macro-F1 / HLT recall / flips |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -106,6 +170,13 @@ Short and long use training character quartiles **≤1,682** and **≥3,108**. L
 | lexical | 0.92464 / 0.90734 | 0.94570 / 0.86737 | 0.89655 / 0.81250 | 0.96460 / 0.93162 | 0.94216 / 0.89786 / 53 |
 | lexical-style | 0.93698 / 0.92483 | 0.94723 / 0.86737 | 0.89392 / 0.80819 | 0.96689 / 0.93590 | 0.93961 / 0.87702 / 133 |
 | lexical-style + xlm-A, OOF | 0.94611 / 0.93357 | 0.95008 / 0.87268 | 0.89786 / 0.81466 | 0.97481 / 0.95085 | Pending |
+| B, raw | 0.90917 / 0.98252 | 0.88241 / 0.94960 | 0.95378 / 0.91164 | 0.99138 / 0.98291 | Pending |
+| A + bias, OOF | 0.94759 / 0.93531 | 0.90940 / 0.85146 | 0.88462 / 0.79310 | 0.97705 / 0.95513 | Pending |
+| B + bias, OOF | 0.94741 / 0.94580 | 0.91949 / 0.87003 | 0.89917 / 0.81681 | 0.98150 / 0.96368 | Pending |
+| L+A, same-fold OOF | 0.94673 / 0.93531 | 0.94783 / 0.87003 | 0.89655 / 0.81250 | 0.97481 / 0.95085 | Pending |
+| L+A + bias, OOF | 0.94828 / 0.94930 | 0.95138 / 0.87798 | 0.89786 / 0.81466 | 0.97817 / 0.95726 | Pending |
+| L+A+B, OOF | 0.94793 / 0.94056 | 0.95018 / 0.87798 | 0.90047 / 0.81897 | 0.97705 / 0.95513 | Pending |
+| L+A+B + bias, OOF | 0.95329 / 0.94930 | 0.95040 / 0.87268 | 0.89392 / 0.80819 | 0.97705 / 0.95513 | Pending |
 
 ### Near-duplicate-filtered vocabulary and style audit
 
@@ -136,16 +207,16 @@ Filtered-development language scores are Macro-F1 / HLT recall. The normalizatio
 | zh | 960 | 0.81562 / 0.69688 | 0.89750 / 0.85313 | 0.90807 / 0.86562 | 0.77643 |
 | unknown | 6 | 0.82222 / 1.00000 | 1.00000 / 1.00000 | 0.82222 / 1.00000 | 0.82222 |
 
-On this population, linear → lexical-style raises HLT recall **0.81000 → 0.90684** overall, **0.71150 → 0.80694** for light HLT, and **0.84017 → 0.93521** for heavy HLT. Short and long Macro-F1 improve **0.85845 → 0.93642** and **0.91074 → 0.94688**. Filtered format normalization yields **0.89081** for linear and **0.93900** for lexical-style. The linked audit records clean per-language scores, normalized scores and error transitions. A matched-population xlm-A or blend rerun remains open. [Winner diagnostics](/tmp/codex-lexical-v1/winner.json) · [Format and baseline breakdown](/tmp/codex-lexical-v1/baseline.json)
+On this population, linear → lexical-style raises HLT recall **0.81000 → 0.90684** overall, **0.71150 → 0.80694** for light HLT, and **0.84017 → 0.93521** for heavy HLT. Short and long Macro-F1 improve **0.85845 → 0.93642** and **0.91074 → 0.94688**. Filtered format normalization yields **0.89081** for linear and **0.93900** for lexical-style. The linked audit records clean per-language scores, normalized scores and error transitions. The matched-population xlm-A/B and blend scores are recorded above. [Winner diagnostics](/tmp/codex-lexical-v1/winner.json) · [Format and baseline breakdown](/tmp/codex-lexical-v1/baseline.json)
 
 ### Remaining experimental evidence
 
 | Comparison | Status and evidence to record |
 | --- | --- |
-| XLM-R A/B and BGE-M3 / mDeBERTa / Qwen3.5-4B | **Pending dev ablations.** Record fixed revisions, seed, layout, token budget, edit targets, memory, throughput, checkpoints, dev metrics and paired intervals. Include contiguous versus head/tail and per-language truncation. |
+| XLM-R A/B and BGE-M3 / mDeBERTa / Qwen3.5-4B | **Seed-41 XLM-R A/B dev comparison complete.** Wave 2 micro-probes and mDeBERTa launch are recorded above. mDeBERTa dev results and full BGE-M3 training are pending. Qwen-A has throughput and failure diagnostics. Matched contiguous versus head-tail comparisons and per-language truncation are pending. |
 | Edit extent and fragment order | **Pending.** Match backbone, token budget and training steps for class-only, edit extent, edit plus order, and shuffled-order runs. Compare n-gram 1–3 versus multiscale 1–7. Test the order gain against both controls on two seeds. |
 | ru/es coverage and augmentation | **Pending.** Review real-language support, use train-derived, parent-cluster-isolated translation stress panels, and record provenance and performance separately. |
-| Final system vs best single | **Pending freeze.** Archive the second-seed comparison, filtered blend diagnostics, any format-normalized neural predictions, and the final member/calibrator choice. |
+| Final system vs best single | **Pending freeze.** Seed-41 filtered blend diagnostics are recorded above. Archive the second-seed comparison, any format-normalized neural predictions, and the final member/calibrator choice. |
 
 ## Official schedule and platform
 
@@ -166,7 +237,7 @@ OpenReview paper submission is open under **Shared Task Track → Task 1: Multil
 
 | Item | USD | Accounting basis |
 | --- | ---: | --- |
-| Cumulative eligible spend | **$0.00** | Current campaign total before credits. Local Mac and 3080 Ti time incurred no rental or API charges. |
+| Cumulative eligible spend | **$0.00** | Current campaign total before credits. Mac calibration, the xlm-B/Qwen-A runs, the CUDA probes and the mDeBERTa launch used local Mac or RTX 3080 Ti resources with no rental, cloud or paid API charges. |
 | Pre-credit campaign cap | **$200.00** | GPU rental, cloud host/storage/transfer and paid API usage combined |
 | Applied credits | **$0.00** | No applied credits recorded. The potential Google Cloud $300 credit is unconfirmed. |
 | Out of pocket | **$0.00** | Spend less applied credits |
