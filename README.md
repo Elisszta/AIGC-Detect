@@ -4,14 +4,21 @@
 
 ## 在 RTX 3080 Ti 上启动
 
-在 **Windows 的 WSL2 / Ubuntu 终端**中运行。Ubuntu 需要能运行 `nvidia-smi`，能访问 GitHub、PyPI 与 Hugging Face；私有仓库需要已登录有权限的 GitHub 账号。把项目放在 WSL 的 Linux 文件系统中。锁文件使用 Python 3.11 和 Linux x86-64 的 CUDA 12.8 PyTorch 构建。首次安装由脚本处理 Python、uv 和 Python 包，模型从固定版本下载到 Hugging Face 缓存。给依赖、底座、检查点和优化器状态预留约 40 GiB 磁盘；这是容量规划值。
+先在 Mac 按[目标书中的 GPU 连接与 GitHub 同步](TRACK1_GOAL.md#gpu-连接与-github-同步)将私有仓库的 `main` 同步到训练机。该流程会创建或更新 `/home/default/AIGC-Detect`。进入 GPU：
 
 ```bash
-cd ~
-gh repo clone Elisszta/AIGC-Detect
-cd AIGC-Detect
+ssh -t default@10.77.11.2
+```
+
+SSH 登录后已在 **WSL2 / Ubuntu**。在远端执行：
+
+```bash
+export PATH="/usr/lib/wsl/lib:$HOME/.local/bin:$PATH"
+cd ~/AIGC-Detect
 bash run.sh
 ```
+
+锁文件使用 Python 3.11 和 Linux x86-64 的 CUDA 12.8 PyTorch 构建。首次启动需要访问官方数据 Release、PyPI 与 Hugging Face。脚本处理 Python、uv 和依赖，模型从固定版本下载到 Hugging Face 缓存。依赖、底座、检查点和优化器状态建议预留约 40 GiB 磁盘。
 
 默认先下载并校验官方训练集，按来源簇划分并产出字符基线。随后用正式 Qwen 底座做三个优化步，实测 NF4、LoRA、保存与恢复，打印 GPU、显存峰值及用时。通过后继续训练 XLM-R 和 Qwen。每完成一个候选便更新开发成绩和当前可用模型。首次默认每个配置训练一轮，每篇取四窗，每窗至多 96 token，单批一篇、有效批量八篇；Qwen 运行两个种子。真实速度以该卡日志为准。
 
@@ -60,10 +67,10 @@ smoke 在临时目录构造小型多模态 Qwen3.5 检查点和 XLM-R 检查点�
 
 ## 用 Goal 接管比赛
 
-在 GPU 机器上克隆并进入项目后，可把下面这行作为 Codex 的 Goal 指令。Agent 从仓库和现有产物恢复，先执行硬件验收，再按赛程推进。GPU 租用、配套云资源和 API 的合计上限为 **200 USD**，按赠金抵扣前的用量累计。
+可在 Mac 项目目录启动 Goal，也可同步后在 GPU 工作树启动。Agent 从仓库和现有产物恢复，先执行硬件验收，再按赛程推进。GPU 租用、配套云资源和 API 的合计上限为 **200 USD**，按赠金抵扣前的用量累计。
 
 ```text
-/goal 以当前仓库 TRACK1_GOAL.md 为完整执行目标，按 README.md 在本机 WSL2/Ubuntu 的 RTX 3080 Ti 上启动。先核对已有产物并运行缺失的验收和实验，再以开发结果驱动选型。自主跟进 Track 1 两阶段提交、成绩、复现包和系统论文，记录回执与实际名次；GPU 租用、云配套和 API 合计用量上限 200 USD。
+/goal 以当前仓库 TRACK1_GOAL.md 为完整执行目标，按目标书核对 GitHub main 与 GPU 工作树的提交，在指定 WSL2 主机的 RTX 3080 Ti 上运行 README.md 中的训练入口。先核对已有产物并运行缺失的验收和实验，再以开发结果驱动选型。自主跟进 Track 1 两阶段提交、成绩、复现包和系统论文，记录回执与实际名次；GPU 租用、云配套和 API 合计用量上限 200 USD。
 ```
 
 完整目标、赛程和最终交付条件见[比赛执行目标](TRACK1_GOAL.md)。

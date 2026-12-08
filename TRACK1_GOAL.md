@@ -8,7 +8,56 @@ Step 1 在无 GPU 的开发机完成实现与 CPU 验收，代码进入私有仓
 
 一次启动负责数据、训练、验证、两阶段正式提交、复现材料和系统论文。队伍已完成报名。Agent 负责日常技术决策、故障恢复、官方更新检查、在队伍账号内按时提交并保存回执。使用已有队伍身份和真实署名信息。首次登录、验证码、作者信息或必须由本人作出的声明若有缺项，一次列出具体所需协助，同时继续可独立完成的工作。
 
-RTX 3080 Ti 可以持续使用，是训练和正式推理的主卡。本次比赛的 **GPU 租用与 API 使用合计上限为 200 美元**，包括 Google Cloud、其他平台偶尔可租的 RTX 5090D，以及云训练产生的配套主机、存储和传输费用。按各平台实际价格、抵扣赠金前的项目用量累计；赠金抵扣和实际自付金额分别记账。Google Cloud 的 300 美元赠金尚待确认。本机 Mac 用于数据审计、轻量实验、编排、归档和复核。项目上下文里如果缺少远程入口，向用户索取 SSH 别名或运行入口，继续完成本机可做的工作。
+RTX 3080 Ti 可以持续使用，是训练和正式推理的主卡。本次比赛的 **GPU 租用与 API 使用合计上限为 200 美元**，包括 Google Cloud、其他平台偶尔可租的 RTX 5090D，以及云训练产生的配套主机、存储和传输费用。按各平台实际价格、抵扣赠金前的项目用量累计；赠金抵扣和实际自付金额分别记账。Google Cloud 的 300 美元赠金尚待确认。本机 Mac 用于数据审计、轻量实验、编排、归档和复核。Mac 上的 Goal 使用下列已验证的 SSH 入口调度主卡。
+
+## GPU 连接与 GitHub 同步
+
+2026 年 12 月 8 日从 Mac 实测，`ssh -t default@10.77.11.2` 直接登录 `Kukushka` 的 Ubuntu 22.04.3 LTS（WSL2），用户为 `default`。自动化命令用 `ssh -T`。CUDA 驱动 API 枚举到 1 张 RTX 3080 Ti，计算能力 8.6，显存 12,288 MiB，驱动 610.88。探查时 WSL 主目录所在文件系统可用 775 GiB。`nvidia-smi` 在 `/usr/lib/wsl/lib`，`uv` 和 `codex` 在 `~/.local/bin`。WSL 对 PyPI、固定版本 Qwen 配置和官方训练集的 GitHub API 元数据请求均返回 HTTP 200。正式 NF4 训练能力由 `check-gpu` 实测。
+
+```bash
+ssh -T default@10.77.11.2 '/usr/lib/wsl/lib/nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv,noheader'
+```
+
+**代码从 GitHub 到 GPU。** Mac 的 `gh` 账号 Elisszta 已验证可读写私有仓库；WSL 本次探查未找到 `gh`，GitHub HTTPS 缺凭据，SSH 公钥也未获仓库访问权。由 Mac 读取 GitHub 已发布的 `main`，通过现有 SSH 增量推送到 GPU 上的裸仓库，再将训练工作树快进到同一提交。首次和后续同步都在 **Mac 的项目目录**执行同一段；开始新实验前同步，并把输出的 SHA 记入实验记录。
+
+```bash
+(
+  set -eu
+  host=default@10.77.11.2
+  relay=ssh://default@10.77.11.2/home/default/.local/share/aigc-detect/relay.git
+  git fetch origin refs/heads/main:refs/remotes/origin/main
+  want=$(git rev-parse refs/remotes/origin/main)
+  ssh -T "$host" 'set -eu; d="$HOME/.local/share/aigc-detect/relay.git"; test -d "$d" || git init -q --bare --initial-branch=main "$d"'
+  git push "$relay" "$want:refs/heads/main"
+  ssh -T "$host" bash -s -- "$want" <<'GPU'
+set -eu
+relay="$HOME/.local/share/aigc-detect/relay.git"
+repo="$HOME/AIGC-Detect"
+if ! test -e "$repo"; then
+    git clone --origin relay --branch main "$relay" "$repo"
+fi
+cd "$repo"
+test "$(git remote get-url relay)" = "$relay"
+test "$(git branch --show-current)" = main
+if test -n "$(git status --porcelain)"; then
+    echo 'GPU 上有待保存的更改，请先检查 git status。' >&2
+    exit 1
+fi
+git pull --ff-only relay main
+test "$(git rev-parse HEAD)" = "$1"
+git rev-parse HEAD
+GPU
+)
+```
+
+**回传代码。** 常规改动在 Mac 提交，以 `git push origin main` 发布后再同步。若 Goal 在 GPU 修复了源码，先在 GPU 把修复提交到具名分支，例如 `gpu/fix-loader`，执行 `git push relay HEAD:refs/heads/gpu/fix-loader`。在 Mac 用 `git fetch ssh://default@10.77.11.2/home/default/.local/share/aigc-detect/relay.git refs/heads/gpu/fix-loader` 取回，在 `main` 检查 `git diff HEAD...FETCH_HEAD`，合并并推送到 GitHub。GPU 工作树切回 `main` 后再运行同步段。`work/` 下的数据、权重与断点保留在 GPU，按复现交付需要另行传输。
+
+**启动训练。** 在 GPU 的 `~/AIGC-Detect` 内执行下面两行。Mac 上运行的 Goal 经 SSH 在远端执行同样的命令，并按项目恢复规则跟踪作业。
+
+```bash
+export PATH="/usr/lib/wsl/lib:$HOME/.local/bin:$PATH"
+bash run.sh
+```
 
 ## 赛题约定
 
