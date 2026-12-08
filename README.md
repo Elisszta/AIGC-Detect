@@ -31,6 +31,7 @@ bash run.sh
 | `linear` | 固定哈希空间的字符 3–5 元 TF-IDF 和线性分类器 |
 | `lexical` | 整篇字符 2–6 元和词 1–2 元 TF-IDF，多项逻辑回归 |
 | `lexical-style` | 将上述词法概率与 110 项文体特征的梯度提升树概率按 0.65 和 0.35 加权 |
+| `lexical-context` | 在上述词法通道合入字符 1 元和词 3 元。用训练集内按来源簇生成的折外预测，校准 LinearSVC，再按篇长和文字系统比例融合 LR（C=64）、SVC 和 253 项文体特征的梯度提升树 |
 | `xlm-A`、`xlm-B` | XLM-R-base 全参数微调，比较三分类与增加编辑幅度监督 |
 | `xlm-large-A`、`xlm-large-B` | 可选的 XLM-R-large 全参数微调，分别使用 A、B 的监督目标 |
 | `qwen-A` | Qwen3.5-4B-Base 文本主干，NF4 + LoRA，直接三分类 |

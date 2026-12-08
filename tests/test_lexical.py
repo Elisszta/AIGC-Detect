@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ import numpy as np
 import torch
 from threadpoolctl import threadpool_limits
 
-from track1 import lexical
+from track1 import context_stack, lexical
 from track1.__main__ import main
 from track1.data import FIELDS, dataset, digest, read, write
 from track1.ensemble import mix
@@ -20,7 +21,7 @@ from track1.evaluation import evaluate, format_metrics, format_text, paired, sli
 from track1.experiment import blind, train_suite
 from track1.freeze import freeze, frozen, predict_target
 from track1.runs import completed, weight_file
-from track1.smoke import tiny_models
+from track1.smoke import examples, tiny_models
 from track1.train import predict_rows
 
 CPU = torch.device("cpu")
@@ -74,6 +75,149 @@ class LexicalCandidates(unittest.TestCase):
         word, _ = lexical.fit_channel(punct, vector, 3)
         self.assertEqual(word.shape, (4, 0))
         np.testing.assert_allclose(lexical.combine(char, word).toarray(), char.toarray())
+
+    def prepare_context_corpus(self):
+        raw = read(self.source)
+        split = read(self.split)
+        for group, words in zip(raw, examples()[1]):
+            if split["groups"][group["group_id"]][0] == "train":
+                for field in FIELDS:
+                    group[field] += " " + " ".join(words[field].split()[:12])
+        # 两个来源簇包含格式归一化后的重复文本，应始终出现在折的同一侧。
+        raw[2][FIELDS[0]] = "  - " + raw[0][FIELDS[0]]
+        write(self.source, raw)
+        write(self.split, dict(split, source_sha256=digest(self.source)))
+        return dataset(self.source, self.split, "train")
+
+    def test_context_oof_training_and_frozen_ensemble(self):
+        from research import lexical_v2_probe as probe
+
+        train = self.prepare_context_corpus()
+        labels = np.array([r["label"] for r in train])
+        groups = probe.train_groups(train)
+        self.assertEqual(groups[0], groups[6])
+        _, _, calibration, folds = probe.partitions(labels, groups)
+        expected_fits = [a for a, _ in folds] + [np.arange(len(train))]
+        regressions = []
+        original_fit = context_stack.LogisticRegression.fit
+
+        def record_fit(estimator, x, y):
+            if estimator.solver == "lbfgs":
+                regressions.append((estimator.C, x.shape, y.copy()))
+            return original_fit(estimator, x, y)
+
+        with patch.object(context_stack.LogisticRegression, "fit", record_fit), patch.object(
+                context_stack, "fit_base", wraps=context_stack.fit_base) as fit:
+            runs = self.train_cpu("linear", "lexical-context")
+        self.assertEqual(fit.call_count, 4)
+        for call, indices in zip(fit.call_args_list, expected_fits, strict=True):
+            np.testing.assert_array_equal(call.args[3], indices)
+            np.testing.assert_array_equal(call.args[2], labels)
+        self.assertEqual([(c, shape) for c, shape, _ in regressions],
+                         [(100., (len(calibration), 1))] * 3 + [(.1, (len(calibration), 62))])
+        for label, (_, _, y) in enumerate(regressions[:3]):
+            np.testing.assert_array_equal(y, labels[calibration] == label)
+        np.testing.assert_array_equal(regressions[3][2], labels[calibration])
+        folder = runs["lexical-context"]
+        run = completed(self.work, folder, self.dev, digest(self.split))
+        model = lexical.load_weights(weight_file(folder, run.cfg))
+        self.assertEqual(model["style"].n_features_in_, 253)
+        self.assertEqual(model["stack"].n_features_in_, 62)
+        self.assertEqual(model["logistic"].C, 64)
+        self.assertEqual(model["word"][0][lexical.VECTORS[1].transform(["devword"]).indices.item()], -1)
+        with patch.object(context_stack, "fit_model", side_effect=AssertionError("重复拟合")):
+            self.assertEqual(self.train_cpu("lexical-context"), runs)
+
+        scores = read(folder / "metrics.json")
+        expected = evaluate(self.dev, run.probs, slice_masks(self.dev, thresholds(train)))
+        self.assertEqual(scores["by_language"], expected["by_language"])
+        self.assertEqual(scores["slices"], dict(expected["slices"], format_normalized=format_metrics(
+            self.dev, run.probs, run.normalized)))
+        normalized = [dict(r, text=format_text(r["text"])) for r in self.dev]
+        np.testing.assert_array_equal(run.normalized, predict_rows(folder, normalized, CPU))
+        baseline = predict_rows(runs["linear"], self.dev, CPU)
+        self.assertEqual(scores["paired_by_cluster"]["linear"], dict(
+            run=str(runs["linear"].relative_to(self.work)), **paired(self.dev, run.probs, baseline)))
+
+        target, fp = freeze(self.work, run_dir=folder, device=CPU)
+        self.assertEqual(fp["inference"]["style_features"], 253)
+        texts = ["", "  。\n", "Paragraph  1.\n\n- 中文، نص؟", *(r["text"] for r in self.dev[:4])]
+        rows = [dict(text=t) for t in texts]
+        singles = np.vstack([predict_target(self.work, target, [r], CPU) for r in rows])
+        order = np.random.default_rng(3).integers(len(rows), size=lexical.BATCH_SIZE + 7)
+        shuffled = [dict(rows[i], id=j, lang="de") for j, i in enumerate(order)]
+        self.assertEqual(predict_target(self.work, target, shuffled, CPU).tobytes(), singles[order].tobytes())
+        self.assertEqual(predict_target(self.work, target, [], CPU).shape, (0, 3))
+        (self.work / "freeze.json").unlink()
+
+        self.cli("ensemble", "--run-dirs", *runs.values(), "--folds", 2, "--calibrate-bias")
+        self.cli("freeze", "--ensemble", self.work / "ensemble.json")
+        spec, locked = frozen(self.work, device=CPU)
+        self.assertIn("bias", spec)
+        self.assertEqual({m["model"] for m in locked["members"]}, set(runs))
+        self.assertEqual(blind(self.work, CPU)["frozen"], locked)
+        ensemble = predict_target(self.work, spec, rows, CPU)
+        self.assertEqual(ensemble.tobytes(), np.vstack([predict_target(self.work, spec, [r], CPU)
+                                                       for r in rows]).tobytes())
+        self.assertEqual(predict_target(self.work, spec, shuffled, CPU).tobytes(), ensemble[order].tobytes())
+        items = [dict(id=i, text=r["text"]) for i, r in reversed(list(enumerate(rows[1:], 1)))]
+        write(self.work / "input.json", items)
+        self.cli("predict", "--input", self.work / "input.json", "--output", self.work / "out.json")
+        self.assertEqual(read(self.work / "out.json"), [dict(id=r["id"], label=int(ensemble[r["id"]].argmax()))
+                                                        for r in items])
+
+    def test_context_rejects_corrupt_components_and_predictions(self):
+        self.prepare_context_corpus()
+        folder = self.train_cpu("lexical-context")["lexical-context"]
+        path = folder / "lexical.joblib"
+        scores = read(folder / "metrics.json")
+
+        def check():
+            completed(self.work, folder, self.dev, digest(self.split))
+
+        for key in ("config_sha256", "weights_sha256", "dev_sha256", "format_sha256"):
+            write(folder / "metrics.json", {k: v for k, v in scores.items() if k != key})
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, key):
+                check()
+        for filename, key in (("dev_predictions.json", "dev_sha256"), ("dev_format_predictions.json", "format_sha256")):
+            predictions = folder / filename
+            saved = predictions.read_bytes()
+            records = json.loads(saved)
+            records[-1]["p"][1] = float("nan")
+            predictions.write_text(json.dumps(records))
+            write(folder / "metrics.json", dict(scores, **{key: digest(predictions)}))
+            with self.subTest(file=filename), self.assertRaises(ValueError):
+                check()
+            predictions.write_bytes(saved)
+
+        original = path.read_bytes()
+        for component in ("trailing", "char", "logistic", "svc", "platt", "style", "stack", "overflow"):
+            model = lexical.load_weights(path)
+            if component == "trailing":
+                with path.open("ab") as f:
+                    f.write(b"corrupt")
+            else:
+                if component == "char":
+                    model["char"][1][-1] = np.inf
+                elif component == "logistic":
+                    model["logistic"].C = 32
+                elif component == "svc":
+                    model["svc"].classes_ = np.array([0, 2, 1])
+                elif component == "platt":
+                    model["platt"][1, 2] = np.nan
+                elif component == "style":
+                    model["style"]._predictors[-1][-1].nodes["value"][-1] = np.nan
+                elif component == "stack":
+                    model["stack"].coef_ = model["stack"].coef_[:, :-1]
+                else:
+                    model["stack"].coef_.fill(np.finfo(np.float64).max)
+                joblib.dump(model, path)
+            write(folder / "metrics.json", dict(scores, weights_sha256=digest(path)))
+            with self.subTest(component=component), self.assertRaisesRegex(ValueError, "权重"):
+                check()
+            path.write_bytes(original)
+        write(folder / "metrics.json", scores)
+        check()
 
     def test_training_reports_cache_and_frozen_predictions(self):
         self.train_cpu("linear")

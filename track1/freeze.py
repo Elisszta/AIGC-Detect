@@ -37,6 +37,9 @@ def member(work, folder, split_hash, single):
                   model_revision=cfg.get("revision"), tokenizer_revision=cfg.get("revision"))
     if cfg["family"] == "linear":
         settings = dict(features="char_tfidf_3_5", batch=1 if single else 32)
+    elif cfg["candidate"] == "lexical-context":
+        settings = dict(features="full_document_char_1_6_word_1_3", batch=lexical.BATCH_SIZE,
+                        style_features=253, stack="train_oof_lr_platt_svc_hgb_length_script")
     elif cfg["family"] == "lexical":
         settings = dict(features="full_document_char_2_6_word_1_2", batch=lexical.BATCH_SIZE,
                         style_weight=lexical.STYLE_WEIGHT if cfg["candidate"] == "lexical-style" else 0.)

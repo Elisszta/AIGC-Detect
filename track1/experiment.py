@@ -33,7 +33,7 @@ def run_config(name, seed, study, args, models):
     family, _, variant = name.rpartition("-")
     family = family or name
     cfg = dict(family=family, candidate=name, seed=seed, split=study["split"], version=1)
-    if name == "lexical-style":
+    if name in ("lexical-style", "lexical-context"):
         cfg["variant"] = variant
     elif family not in ("linear", "lexical"):
         cfg.update(variant=variant, model=str(models[family][0]), revision=models[family][1],

@@ -10,6 +10,7 @@ import numpy as np
 from scipy.sparse import csr_matrix, hstack, vstack
 from scipy.special import softmax
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble._hist_gradient_boosting.common import PREDICTOR_RECORD_DTYPE
 from sklearn.feature_extraction.text import HashingVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import normalize
@@ -17,7 +18,7 @@ from threadpoolctl import threadpool_limits
 
 from track1.data import atomic
 
-CANDIDATES = ("lexical", "lexical-style")
+CANDIDATES = ("lexical", "lexical-style", "lexical-context")
 BATCH_SIZE = 128
 STYLE_WEIGHT = .35
 STYLE_ITERATIONS = 240
@@ -132,6 +133,14 @@ def tfidf(counts, columns, idf):
     return normalize(matrix, copy=False) if len(idf) else matrix
 
 
+def channel_state(df, n_docs, minimum_df):
+    selected = df >= minimum_df
+    columns = np.full(len(df), -1, dtype=np.int32)
+    columns[selected] = np.arange(selected.sum(), dtype=np.int32)
+    idf = (1 + np.log((1 + n_docs) / (1 + df[selected]))).astype(np.float32)
+    return columns, idf
+
+
 def fit_channel(texts, vector, minimum_df):
     df = np.zeros(vector.n_features, dtype=np.int32)
     blocks = []
@@ -139,10 +148,7 @@ def fit_channel(texts, vector, minimum_df):
         counts = vector.transform(texts[start:start + BATCH_SIZE])
         np.add.at(df, counts.indices, 1)
         blocks.append(counts)
-    selected = df >= minimum_df
-    columns = np.full(vector.n_features, -1, dtype=np.int32)
-    columns[selected] = np.arange(selected.sum(), dtype=np.int32)
-    idf = (1 + np.log((1 + len(texts)) / (1 + df[selected]))).astype(np.float32)
+    columns, idf = channel_state(df, len(texts), minimum_df)
     for i, block in enumerate(blocks):
         blocks[i] = tfidf(block, columns, idf)
     return vstack(blocks, format="csr"), (columns, idf)
@@ -154,6 +160,12 @@ def combine(char, word):
 
 
 def fit(rows, path, cfg):
+    if cfg["candidate"] == "lexical-context":
+        from track1.context_stack import fit_model
+        with threadpool_limits(limits=4):
+            model = fit_model(rows, cfg)
+        atomic(path, lambda tmp: joblib.dump(model, tmp))
+        return
     texts = [r["text"] for r in rows]
     labels = np.asarray([r["label"] for r in rows])
     model = dict(config=cfg)
@@ -194,6 +206,9 @@ def load_weights(path):
 
 
 def predict_batch(model, texts):
+    if model["config"]["candidate"] == "lexical-context":
+        from track1.context_stack import predict_batch as predict_context
+        return predict_context(model, texts)
     char, word = (tfidf(vector.transform(texts), *model[name])
                   for name, vector in zip(("char", "word"), VECTORS))
     probs = probabilities(model["logistic"].decision_function(combine(char, word)))
@@ -219,7 +234,7 @@ def predict(rows, path):
 
 def verify(path, cfg):
     model = load_weights(path)
-    if model["config"] != cfg or ("style" in model) != (cfg["candidate"] == "lexical-style"):
+    if model["config"] != cfg or ("style" in model) != (cfg["candidate"] in ("lexical-style", "lexical-context")):
         raise ValueError("词法权重与候选配置不符")
     width = 0
     for name, vector in zip(("char", "word"), VECTORS):
@@ -241,27 +256,38 @@ def verify(path, cfg):
     for weights, bias in zip(logistic.coef_, logistic.intercept_):
         if np.linalg.norm(weights / limit) + abs(bias) / limit > 1:
             raise ValueError("词法分类器系数可能导致得分溢出")
-    if "style" in model:
-        verify_style(model["style"])
+    if cfg["candidate"] == "lexical-context":
+        from track1.context_stack import verify_model
+        verify_model(model, width)
+    elif "style" in model:
+        verify_style(model["style"], len(style("")))
     with threadpool_limits(limits=1):
         predict_batch(model, ["", "A short text.\n- 123 中文، نص"])
 
 
-def verify_style(estimator):
+def verify_style(estimator, width):
     if (not isinstance(estimator, HistGradientBoostingClassifier)
-            or estimator.n_features_in_ != len(style("")) or not np.array_equal(estimator.classes_, [0, 1, 2])
+            or estimator.n_features_in_ != width or not np.array_equal(estimator.classes_, [0, 1, 2])
             or estimator.n_iter_ != STYLE_ITERATIONS or estimator.n_trees_per_iteration_ != 3
             or estimator._baseline_prediction.shape != (1, 3) or not np.isfinite(estimator._baseline_prediction).all()):
         raise ValueError("文体分类器权重无效")
+    limit = np.finfo(np.float64).max
+    score_bounds = np.abs(estimator._baseline_prediction[0]) / limit
     for trees in estimator._predictors:
         if len(trees) != 3:
             raise ValueError("文体分类器缺少分类树")
-        for tree in trees:
+        for label, tree in enumerate(trees):
             nodes = tree.nodes
+            if nodes.ndim != 1 or nodes.dtype != PREDICTOR_RECORD_DTYPE or (nodes["is_leaf"] > 1).any():
+                raise ValueError("文体分类树的节点类型无效")
             branch = np.flatnonzero(nodes["is_leaf"] == 0)
             if (not len(nodes) or not np.isfinite(nodes["value"]).all() or nodes["is_categorical"].any()
                     or not np.isfinite(nodes["num_threshold"][branch]).all()
-                    or (nodes["feature_idx"][branch] >= estimator.n_features_in_).any()
-                    or any(((nodes[side][branch] <= branch) | (nodes[side][branch] >= len(nodes))).any()
-                           for side in ("left", "right"))):
+                    or (nodes["feature_idx"][branch] < 0).any() or (nodes["feature_idx"][branch] >= width).any()
+                    or any((nodes[side][branch] <= branch).any() for side in ("left", "right"))
+                    or not np.array_equal(np.sort(np.r_[nodes["left"][branch], nodes["right"][branch]]),
+                                          np.arange(1, len(nodes)))):
                 raise ValueError("文体分类树的节点无效")
+            score_bounds[label] += np.abs(nodes["value"][nodes["is_leaf"] == 1]).max() / limit
+    if (score_bounds > 1).any():
+        raise ValueError("文体分类树的累加得分可能溢出")

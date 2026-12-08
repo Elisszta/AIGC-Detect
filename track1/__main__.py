@@ -101,7 +101,8 @@ def main():
             print(json.dumps(blind(work, device, args.run_dir, args.ensemble), ensure_ascii=False))
             return
         if args.action == "run" and device.type != "cuda" and set(args.models) - {"linear", *lexical.CANDIDATES}:
-            cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU。本机可运行 smoke 或选择 linear、lexical、lexical-style")
+            cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU。本机可运行 smoke 或选择 "
+                      + "、".join(("linear", *lexical.CANDIDATES)))
         source, split = sources(work)
         if args.action == "prepare":
             print(json.dumps({k: v for k, v in read(split).items() if k not in ("groups", "near_matches")}, ensure_ascii=False))
