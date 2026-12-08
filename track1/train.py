@@ -6,7 +6,7 @@ import time
 import numpy as np
 import torch
 
-from track1 import linear
+from track1 import lexical, linear
 from track1.data import atomic, digest, metrics, read, write
 from track1.evaluation import evaluate, format_metrics, format_probabilities
 from track1.runs import verify_weights, weight_file
@@ -196,6 +196,8 @@ def predict_rows(folder, rows, device, *, single=False, local_files_only=False):
     cfg = read(folder / "config.json")
     if cfg["family"] == "linear":
         return linear.predict(rows, folder / "linear.joblib", size=1 if single else 32)
+    if cfg["family"] == "lexical":
+        return lexical.predict(rows, weight_file(folder, cfg))
     if cfg["quantized"] and device.type != "cuda":
         raise RuntimeError("正式 Qwen NF4 推理需要 CUDA")
     tok = tokenizer(cfg, local_files_only=local_files_only)

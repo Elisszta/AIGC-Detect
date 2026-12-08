@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from track1 import lexical
 from track1.data import read, test_rows, write
 from track1.experiment import blind, sources, train_suite
 from track1.ensemble import build_ensemble
@@ -30,7 +31,8 @@ def main():
         if name != "smoke":
             cmd.add_argument("--work", type=Path, default=Path("work"))
         if name == "run":
-            cmd.add_argument("--models", nargs="+", choices=CANDIDATES + ["xlm-large-A", "xlm-large-B"], default=CANDIDATES)
+            cmd.add_argument("--models", nargs="+", choices=[*CANDIDATES, "xlm-large-A", "xlm-large-B", *lexical.CANDIDATES],
+                             default=CANDIDATES)
             cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
             for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):
                 cmd.add_argument("--" + key, type=positive, default=default)
@@ -93,8 +95,8 @@ def main():
         if args.action == "blind":
             print(json.dumps(blind(work, device, args.run_dir, args.ensemble), ensure_ascii=False))
             return
-        if args.action == "run" and any(n != "linear" for n in args.models) and device.type != "cuda":
-            cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU；本机可执行 smoke 或 run --models linear")
+        if args.action == "run" and device.type != "cuda" and set(args.models) - {"linear", *lexical.CANDIDATES}:
+            cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU。本机可运行 smoke 或选择 linear、lexical、lexical-style")
         source, split = sources(work)
         if args.action == "prepare":
             print(json.dumps({k: v for k, v in read(split).items() if k not in ("groups", "near_matches")}, ensure_ascii=False))

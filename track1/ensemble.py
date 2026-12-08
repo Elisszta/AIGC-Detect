@@ -23,6 +23,8 @@ def mix(probabilities, weights, temperatures):
     # 始终在单篇的三类上归一化；按冻结的成员顺序逐项累加。
     result = np.zeros_like(probabilities[0], dtype=float)
     for p, w, t in zip(probabilities, weights, temperatures, strict=True):
+        # 词法模型输出 float32，线上混合与读取开发 JSON 的校准均使用 float64。
+        p = np.asarray(p, dtype=float)
         if t != 1.:
             logits = np.log(np.maximum(p, 1e-15)) / t
             exp = np.exp(logits - logits.max(axis=1, keepdims=True))

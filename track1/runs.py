@@ -12,7 +12,7 @@ import torch
 from sklearn.linear_model import SGDClassifier
 from transformers import XLMRobertaConfig, XLMRobertaModel
 
-from track1 import linear
+from track1 import lexical, linear
 from track1.data import digest, read
 from track1.evaluation import bootstrap, difference
 from track1.network import MODELS
@@ -27,7 +27,9 @@ def run_path(work, value):
 
 
 def weight_file(folder, cfg):
-    return folder / ("linear.joblib" if cfg["family"] == "linear" else "best.pt")
+    if cfg["family"] in ("linear", "lexical"):
+        return folder / f"{cfg['family']}.joblib"
+    return folder / "best.pt"
 
 
 def verify_xlm_backbone(state, cfg, hidden):
@@ -61,6 +63,8 @@ def verify_weights(path, cfg, recorded_hash=None):
                     or idf.shape != (width,) or estimator.coef_.shape != (3, width) or estimator.intercept_.shape != (3,)
                     or not all(np.isfinite(v).all() for v in (idf, estimator.coef_, estimator.intercept_))):
                 raise ValueError("TF-IDF 或三分类器参数无效")
+        elif cfg["family"] == "lexical":
+            lexical.verify(path, cfg)
         else:
             # 旧版没有文件哈希，流式校验归档 CRC。读取张量元数据无需加载数 GB 底座到内存。
             if recorded_hash is None:
@@ -119,12 +123,18 @@ def completed(work, folder, rows, split_hash):
     if cfg["split"] != split_hash:
         raise ValueError(f"{folder} 与评测切分不匹配")
     family, _, variant = cfg["candidate"].rpartition("-")
-    if (cfg["family"] not in {"linear", "xlm", "xlm-large", "qwen"} or cfg["family"] != (family or cfg["candidate"])
+    if (cfg["family"] not in {"linear", "lexical", "xlm", "xlm-large", "qwen"}
+            or cfg["family"] != (family or cfg["candidate"])
+            or (cfg["family"] == "lexical" and cfg["candidate"] not in lexical.CANDIDATES)
             or type(cfg["seed"]) is not int or (family and cfg.get("variant") != variant)):
         raise ValueError(f"{folder} 的模型配置与候选名不一致")
     scores = read(folder / "metrics.json")
     if not isinstance(scores, dict):
         raise ValueError(f"{folder} 开发指标无效")
+    if cfg["family"] == "lexical":
+        for key in ("weights_sha256", "config_sha256", "dev_sha256", "format_sha256"):
+            if not isinstance(scores.get(key), str) or not scores[key].strip():
+                raise ValueError(f"{folder} 缺少有效的实验指纹 {key}")
     weight = weight_file(folder, cfg)
     verify_weights(weight, cfg, scores.get("weights_sha256", cfg.get("weights_sha256")))
     for key, name in (("config_sha256", "config.json"), ("dev_sha256", "dev_predictions.json"),

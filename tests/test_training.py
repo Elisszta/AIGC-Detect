@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from track1.__main__ import CANDIDATES, main
+from track1.__main__ import main
 from track1.data import dataset, prepare, read, write
 from track1.ensemble import build_ensemble
 from track1.experiment import run_config, train_suite
@@ -85,7 +85,7 @@ class Training(unittest.TestCase):
                     return suite.call_args.args[3]
 
             default = parse([])
-            self.assertEqual(default.models, CANDIDATES)
+            self.assertEqual(default.models, ["linear", "xlm-A", "xlm-B", "qwen-A", "qwen-B", "qwen-C", "qwen-D"])
             self.assertEqual(default.layout, "windows")
             self.assertEqual((default.lr, default.lr_schedule, default.warmup_ratio), (None, "constant", 0.))
             args = parse(["--models", "xlm-large-B", "qwen-A", "--lr", ".0003", "--layout", "contiguous",

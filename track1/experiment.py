@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 
 import torch
 
-from track1 import linear
+from track1 import lexical, linear
 from track1.data import dataset, digest, official, prepare, read, verified_split, write
 from track1.evaluation import bootstrap, difference, evaluate, format_metrics, format_probabilities, paired, slice_masks, thresholds
 from track1.runs import catalog, completed, order_evidence, references
@@ -32,7 +32,9 @@ def run_config(name, seed, study, args, models):
     family, _, variant = name.rpartition("-")
     family = family or name
     cfg = dict(family=family, candidate=name, seed=seed, split=study["split"], version=1)
-    if family != "linear":
+    if name == "lexical-style":
+        cfg["variant"] = variant
+    elif family not in ("linear", "lexical"):
         cfg.update(variant=variant, model=str(models[family][0]), revision=models[family][1],
                    tokens=args.tokens, batch=args.batch, accum=args.accum, epochs=args.epochs,
                    save_steps=args.save_steps, quantized=study["quantized"] and family == "qwen",
@@ -83,12 +85,12 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
 
     def matches(run):
         cfg = run.cfg
-        return (cfg["family"] in {"linear", *models}
+        return (cfg["family"] in {"linear", "lexical", *models}
                 and cfg == run_config(cfg["candidate"], cfg["seed"], study, args, models))
 
     active = [r for r in runs.values() if matches(r)]
     select(work, study, active, runs, dev_rows, slices)
-    for family in ("linear", "xlm", "xlm-large", "qwen"):
+    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen"):
         variants = [name for name in args.models if (name.rpartition("-")[0] or name) == family]
         if not variants:
             continue
@@ -112,6 +114,10 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
                         path = folder / "linear.joblib"
                         linear.fit(train, path, seed)
                         report(folder, dev_rows, linear.predict(dev_rows, path), slices)
+                    elif family == "lexical":
+                        path = folder / "lexical.joblib"
+                        lexical.fit(train, path, cfg)
+                        report(folder, dev_rows, lexical.predict(dev_rows, path), slices)
                     else:
                         if enc is None:
                             tok = tokenizer(cfg)

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from track1 import lexical
 from track1.data import digest, read, verified_split, write
 from track1.ensemble import predict_ensemble, validate_mix
 from track1.runs import catalog, completed, order_evidence, references, reject_control, require_submission_model, run_path, weight_file
@@ -32,10 +33,13 @@ def member(work, folder, split_hash, single):
     if not weight.is_file() or not weight.stat().st_size:
         raise ValueError(f"{folder} 缺少完整权重")
     result = dict(run=os.path.relpath(folder.resolve(), work.resolve()), weights_sha256=digest(weight),
-                  config_sha256=digest(folder / "config.json"), model=cfg.get("model", "linear"),
+                  config_sha256=digest(folder / "config.json"), model=cfg.get("model", cfg["candidate"]),
                   model_revision=cfg.get("revision"), tokenizer_revision=cfg.get("revision"))
     if cfg["family"] == "linear":
         settings = dict(features="char_tfidf_3_5", batch=1 if single else 32)
+    elif cfg["family"] == "lexical":
+        settings = dict(features="full_document_char_2_6_word_1_2", batch=lexical.BATCH_SIZE,
+                        style_weight=lexical.STYLE_WEIGHT if cfg["candidate"] == "lexical-style" else 0.)
     else:
         settings = dict(layout=cfg.get("layout", "windows"), tokens=cfg["tokens"], quantized=cfg["quantized"],
                         batch=1 if single else cfg["batch"], tokenizer=cfg["model"], use_fast=True)
