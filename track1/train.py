@@ -38,7 +38,7 @@ def amp(device):
 
 def inference_batch(cfg, single=False):
     # 固定单篇形状，让新底座在开发、盲评和提交时逐位复现同一篇的概率。
-    return 1 if single or cfg["family"] in ("bge-m3", "mdeberta") else cfg["batch"]
+    return 1 if single or cfg["family"] in ("bge-m3", "mdeberta", "qwen3") else cfg["batch"]
 
 
 @torch.inference_mode()

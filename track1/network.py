@@ -14,11 +14,13 @@ from track1.data import PAIRS, extent, normalize
 
 MODELS = {
     "qwen": ("Qwen/Qwen3.5-4B-Base", "1001bb4d826a52d1f399e183466143f4da7b741b"),
+    "qwen3": ("Qwen/Qwen3-4B-Base", "906bfd4b4dc7f14ee4320094d8b41684abff8539"),
     "xlm-large": ("FacebookAI/xlm-roberta-large", "c23d21b0620b635a76227c604d44e43a9f0ee389"),
     "xlm": ("FacebookAI/xlm-roberta-base", "e73636d4f797dec63c3081bb6ed5c7b0bb3f2089"),
     "bge-m3": ("BAAI/bge-m3", "5617a9f61b028005a4858fdac845db406aefb181"),
     "mdeberta": ("microsoft/mdeberta-v3-base", "a0484667b22365f84929a935b5e50a51f71f159d"),
 }
+DECODERS = ("qwen", "qwen3")
 
 
 class MDebertaTokenizer:
@@ -72,7 +74,7 @@ def tokenizer(cfg, *, local_files_only=False):
     if config.model_type == "xlm-roberta":
         limit -= config.pad_token_id + 1  # XLM-R 的位置编号从 padding_idx + 1 开始。
     limit = min(limit, tok.model_max_length)
-    minimum = 2 if cfg["family"] == "qwen" else 3
+    minimum = 2 if cfg["family"] in DECODERS else 3
     if not minimum <= cfg["tokens"] <= limit:
         raise ValueError(f"输入 token 上限须在 [{minimum}, {limit}] 范围内")
     return tok
@@ -81,7 +83,7 @@ def tokenizer(cfg, *, local_files_only=False):
 def windows(tok, text, limit, family, layout="windows"):
     enc = tok(text, add_special_tokens=False, return_offsets_mapping=True, verbose=False)
     ids, offsets = enc["input_ids"], enc["offset_mapping"]
-    start_token = [] if family == "qwen" else [tok.bos_token_id if tok.bos_token_id is not None else tok.cls_token_id]
+    start_token = [] if family in DECODERS else [tok.bos_token_id if tok.bos_token_id is not None else tok.cls_token_id]
     end_token = [tok.eos_token_id if tok.eos_token_id is not None else tok.sep_token_id]
     room = limit - len(start_token) - len(end_token)
     if room < 1:
@@ -185,6 +187,17 @@ def bge_lora(core, rank):
     return get_peft_model(core, config).get_base_model()
 
 
+def qwen_lora(backbone, cfg):
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    if cfg["family"] == "qwen":
+        targets.extend(["in_proj_qkv", "out_proj"])
+        if cfg.get("lora_targets") == "extended":
+            targets.extend(["in_proj_a", "in_proj_b", "in_proj_z"])
+    rank = cfg.get("lora_rank", 16)
+    adapters = LoraConfig(r=rank, lora_alpha=2*rank, lora_dropout=.05, target_modules=targets)
+    return get_peft_model(backbone, adapters).get_base_model()
+
+
 class Detector(nn.Module):
     def __init__(self, cfg, device, *, local_files_only=False):
         super().__init__()
@@ -192,28 +205,31 @@ class Detector(nn.Module):
         source = dict(revision=cfg["revision"], local_files_only=local_files_only)
         kwargs = dict(source, output_loading_info=True)
         checkpoint_kwargs = {"use_reentrant": False}
-        if cfg["family"] == "qwen":
+        if cfg["family"] in DECODERS:
             config = AutoConfig.from_pretrained(model, **source).get_text_config()
             config.use_cache = False
             if cfg["quantized"]:
                 dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                if cfg["family"] == "qwen3" and (device.type != "cuda" or dtype != torch.bfloat16):
+                    raise RuntimeError("Qwen3 NF4 需要支持 BF16 的 CUDA 设备")
                 kwargs.update(dtype=dtype, device_map={"": device.index or 0},
                               quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                                                      bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype))
-            loaded, info = Qwen3_5ForCausalLM.from_pretrained(model, config=config, **kwargs)
+            if cfg["family"] == "qwen3":
+                if config.model_type != "qwen3":
+                    raise ValueError("Qwen3 需要 qwen3 文本主干")
+                loaded, info = AutoModel.from_pretrained(model, config=config, attn_implementation="sdpa", **kwargs)
+            else:
+                loaded, info = Qwen3_5ForCausalLM.from_pretrained(model, config=config, **kwargs)
             if cfg["quantized"]:
                 if not getattr(loaded, "is_loaded_in_4bit", False):
                     raise RuntimeError("Qwen 底座未按 NF4 加载")
                 loaded = prepare_model_for_kbit_training(loaded, gradient_checkpointing_kwargs=checkpoint_kwargs)
-            targets = ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "out_proj", "up_proj", "down_proj", "gate_proj"]
-            if cfg.get("lora_targets") == "extended":
-                targets.extend(["in_proj_a", "in_proj_b", "in_proj_z"])
-            rank = cfg.get("lora_rank", 16)
-            adapters = LoraConfig(r=rank, lora_alpha=2*rank, lora_dropout=.05, target_modules=targets)
             # NF4 加载标记在外层模型上，先用它选择 PEFT 量化层与梯度检查点，再取已注入的文本主干。
-            adapted = get_peft_model(loaded, adapters)
-            core = adapted.get_base_model().model
-            del adapted, loaded
+            core = qwen_lora(loaded, cfg)
+            if cfg["family"] == "qwen":
+                core = core.model
+            del loaded
         else:
             if cfg["family"] == "mdeberta":
                 # 官方权重含 FP16 张量，全量微调用 FP32 参数和 AdamW 状态，前向精度由 autocast 控制。
@@ -247,15 +263,17 @@ class Detector(nn.Module):
     def forward(self, ids, mask):
         hidden = self.core(input_ids=ids, attention_mask=mask, return_dict=True).last_hidden_state
         if self.layout == "windows":
-            index = mask.sum(-1)-1 if self.family == "qwen" else torch.zeros_like(mask[:, 0])
+            index = mask.sum(-1)-1 if self.family in DECODERS else torch.zeros_like(mask[:, 0])
             pooled = hidden[torch.arange(len(ids), device=ids.device), index].reshape(-1, 4, hidden.shape[-1])
         else:
             # 同一次注意力计算覆盖全部可见 token，四段各取末位供原有分类头和顺序头使用。
-            start = int(self.family != "qwen")
+            start = int(self.family not in DECODERS)
             used = mask.sum(-1) - start - 1
             mid = used // 2
             ends = torch.stack([mid // 2, mid, mid + (used-mid)//2, used], dim=1)
             positions = (start + ends - 1).clamp_min(0)
+            if self.family == "qwen3":
+                positions[:, -1] = used  # 解码器从位置 0 开始，EOS 紧随正文。
             pooled = hidden[torch.arange(len(ids), device=ids.device)[:, None], positions]
         pos = torch.tanh(self.project(pooled.float()))
         flat = pos.flatten(1)

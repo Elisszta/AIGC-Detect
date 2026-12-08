@@ -32,7 +32,7 @@ def main():
             cmd.add_argument("--work", type=Path, default=Path("work"))
         if name == "run":
             cmd.add_argument("--models", nargs="+", choices=[*CANDIDATES, "xlm-large-A", "xlm-large-B", "bge-m3-A",
-                             "bge-m3-B", "mdeberta-A", "mdeberta-B", *lexical.CANDIDATES],
+                             "bge-m3-B", "mdeberta-A", "mdeberta-B", "qwen3-A", "qwen3-B", *lexical.CANDIDATES],
                              default=CANDIDATES)
             cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
             for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):

@@ -10,12 +10,13 @@ import joblib
 import numpy as np
 import torch
 from sklearn.linear_model import SGDClassifier
-from transformers import AutoConfig, DebertaV2Config, DebertaV2Model, XLMRobertaConfig, XLMRobertaModel
+from transformers import (AutoConfig, DebertaV2Config, DebertaV2Model, Qwen3Config, Qwen3Model,
+                          XLMRobertaConfig, XLMRobertaModel)
 
 from track1 import lexical, linear
 from track1.data import digest, read
 from track1.evaluation import bootstrap, difference
-from track1.network import MODELS, bge_lora
+from track1.network import MODELS, bge_lora, qwen_lora
 
 
 def run_path(work, value):
@@ -32,11 +33,14 @@ def weight_file(folder, cfg):
     return folder / "best.pt"
 
 
-def verify_encoder_backbone(state, cfg, hidden):
+def verify_backbone(state, cfg, hidden):
     family = cfg["family"]
     # 固定发布版本的参数维度，离线校准机器无需下载底座。
     if (cfg["model"], cfg["revision"]) != MODELS[family]:
         config = AutoConfig.from_pretrained(cfg["model"], revision=cfg["revision"], local_files_only=True)
+    elif family == "qwen3":
+        config = Qwen3Config(hidden_size=2560, num_hidden_layers=36, num_attention_heads=32, num_key_value_heads=8,
+                             head_dim=128, intermediate_size=9728, vocab_size=151936)
     elif family == "mdeberta":
         config = DebertaV2Config(hidden_size=768, num_hidden_layers=12, num_attention_heads=12, intermediate_size=3072,
                                  vocab_size=251000, relative_attention=True, position_buckets=256, share_att_key=True,
@@ -47,13 +51,18 @@ def verify_encoder_backbone(state, cfg, hidden):
                                   intermediate_size=4*width, vocab_size=250002, type_vocab_size=1,
                                   max_position_embeddings=8194 if family == "bge-m3" else 514)
     with torch.device("meta"):
-        backbone = DebertaV2Model(config) if family == "mdeberta" else XLMRobertaModel(config, add_pooling_layer=False)
-        if family == "bge-m3" and cfg.get("lora_rank"):
-            backbone = bge_lora(backbone, cfg["lora_rank"])
+        if family == "qwen3":
+            backbone = qwen_lora(Qwen3Model(config), cfg)
+        elif family == "mdeberta":
+            backbone = DebertaV2Model(config)
+        else:
+            backbone = XLMRobertaModel(config, add_pooling_layer=False)
+            if family == "bge-m3" and cfg.get("lora_rank"):
+                backbone = bge_lora(backbone, cfg["lora_rank"])
     expected = {f"core.{k}": v.shape for k, v in backbone.named_parameters() if v.requires_grad}
     actual = {k: v.shape for k, v in state.items() if k.startswith("core.")}
     if config.hidden_size != hidden or actual != expected:
-        architecture = "DeBERTa-v2" if family == "mdeberta" else "XLM-R"
+        architecture = {"mdeberta": "DeBERTa-v2", "qwen3": "Qwen3 LoRA"}.get(family, "XLM-R")
         raise ValueError(f"{architecture} 底座参数名或形状与模型配置不一致")
 
 
@@ -74,22 +83,23 @@ def verify_weights(path, cfg, recorded_hash=None):
         elif cfg["family"] == "lexical":
             lexical.verify(path, cfg)
         else:
-            # 旧版没有文件哈希，流式校验归档 CRC。读取张量元数据无需加载数 GB 底座到内存。
+            # 旧版没有文件哈希，流式校验归档 CRC。
             if recorded_hash is None:
                 with zipfile.ZipFile(path) as archive:
                     if archive.testzip() is not None:
                         raise ValueError("归档 CRC 不一致")
-            state = torch.load(path, map_location="meta", weights_only=True, mmap=True)
-            if not isinstance(state, dict) or not all(isinstance(v, torch.Tensor) and v.is_floating_point()
-                                                       and v.numel() for v in state.values()):
-                raise ValueError("需要非空浮点权重张量")
+            state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            if not isinstance(state, dict) or not all(isinstance(v, torch.Tensor) and v.layout == torch.strided
+                                                       and v.is_floating_point() and v.numel() for v in state.values()):
+                raise ValueError("需要非空稠密浮点权重张量")
             hidden = state["project.weight"].shape[1]
             shapes = {"project.weight": (128, hidden), "project.bias": (128,), "classifier.weight": (3, 512),
                       "classifier.bias": (3,), "edit.weight": (1, 512), "edit.bias": (1,),
                       "pair.0.weight": (64, 256), "pair.0.bias": (64,), "pair.2.weight": (1, 64), "pair.2.bias": (1,)}
             if any(tuple(state[k].shape) != shape for k, shape in shapes.items()):
                 raise ValueError("检测头参数形状无效")
-            if cfg["family"] in ("bge-m3", "mdeberta") and {k for k in state if not k.startswith("core.")} != shapes.keys():
+            if (cfg["family"] in ("bge-m3", "mdeberta", "qwen3")
+                    and {k for k in state if not k.startswith("core.")} != shapes.keys()):
                 raise ValueError("检测头参数名与模型配置不一致")
             if cfg["family"] == "qwen":
                 rank = cfg.get("lora_rank", 16)
@@ -98,7 +108,11 @@ def verify_weights(path, cfg, recorded_hash=None):
                                        or state[k.replace(".lora_A.", ".lora_B.")].shape[1] != rank for k in adapters):
                     raise ValueError("Qwen LoRA 参数无效")
             else:
-                verify_encoder_backbone(state, cfg, hidden)
+                verify_backbone(state, cfg, hidden)
+            # 按行检查内存映射的权重，避免为整张词嵌入表分配临时张量。
+            for name, tensor in state.items():
+                if not all(torch.isfinite(rows).all() for rows in torch.atleast_1d(tensor).split(1024)):
+                    raise ValueError(f"权重 {name} 含 NaN 或 Inf")
     except Exception as exc:
         raise ValueError(f"{path} 的权重文件无法用于该模型：{exc}") from exc
 
@@ -135,7 +149,7 @@ def completed(work, folder, rows, split_hash):
     family, _, variant = cfg["candidate"].rpartition("-")
     if (cfg["family"] not in {"linear", "lexical", *MODELS}
             or cfg["family"] != (family or cfg["candidate"])
-            or (cfg["family"] in ("bge-m3", "mdeberta") and variant not in ("A", "B"))
+            or (cfg["family"] in ("bge-m3", "mdeberta", "qwen3") and variant not in ("A", "B"))
             or (cfg["family"] == "lexical" and cfg["candidate"] not in lexical.CANDIDATES)
             or type(cfg["seed"]) is not int or (family and cfg.get("variant") != variant)):
         raise ValueError(f"{folder} 的模型配置与候选名不一致")

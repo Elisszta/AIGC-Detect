@@ -11,7 +11,7 @@ from track1.data import dataset, digest, official, prepare, read, verified_split
 from track1.evaluation import bootstrap, difference, evaluate, format_metrics, format_probabilities, paired, slice_masks, thresholds
 from track1.runs import catalog, completed, order_evidence, references
 from track1.freeze import freeze, frozen, predict_target
-from track1.network import MODELS, encode, tokenizer
+from track1.network import DECODERS, MODELS, encode, tokenizer
 from track1.train import fit_neural, predict_rows, report, save_dev_metrics, save_format_report
 
 
@@ -38,14 +38,14 @@ def run_config(name, seed, study, args, models):
     elif family not in ("linear", "lexical"):
         cfg.update(variant=variant, model=str(models[family][0]), revision=models[family][1],
                    tokens=args.tokens, batch=args.batch, accum=args.accum, epochs=args.epochs,
-                   save_steps=args.save_steps, quantized=study["quantized"] and family == "qwen",
-                   lr=getattr(args, "lr", None) or (1e-4 if family == "qwen" else 2e-5))
+                   save_steps=args.save_steps, quantized=study["quantized"] and family in DECODERS,
+                   lr=getattr(args, "lr", None) or (1e-4 if family in DECODERS else 2e-5))
         # 显式使用默认参数时也能命中原版配置和断点哈希。
         for key, default in SWEEP_DEFAULTS.items():
             value = study.get(key, getattr(args, key, default))
             if value == default or (key == "lora_targets" and family != "qwen"):
                 continue
-            if key == "lora_rank" and (family not in ("bge-m3", "qwen") or (family == "qwen" and value == 16)):
+            if key == "lora_rank" and family != "bge-m3" and (family not in DECODERS or value == 16):
                 continue
             cfg[key] = value
     return cfg
@@ -97,12 +97,12 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
 
     active = [r for r in runs.values() if matches(r)]
     select(work, study, active, runs, dev_rows, slices)
-    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen", "bge-m3", "mdeberta"):
+    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen", "bge-m3", "mdeberta", "qwen3"):
         variants = [name for name in args.models if (name.rpartition("-")[0] or name) == family]
         if not variants:
             continue
         enc = dev_enc = pad = None
-        seeds = args.seeds if family == "qwen" else args.seeds[:1]
+        seeds = args.seeds if family in DECODERS else args.seeds[:1]
         for seed in seeds:
             for name in variants:
                 cfg = run_config(name, seed, study, args, models)

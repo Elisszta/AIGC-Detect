@@ -51,6 +51,7 @@ def calibrate(probs, labels):
 
 
 def build_ensemble(work, source, split, run_dirs, output, folds=5):
+    """通过 completed 校验各成员的 run 目录，支持 qwen3-A/B 与 lexical-style 联合校准。"""
     rows = dataset(source, split, "dev")
     split_hash = digest(split)
     pool = catalog(work, rows, split_hash)

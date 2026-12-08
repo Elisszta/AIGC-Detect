@@ -47,6 +47,8 @@ def member(work, folder, split_hash, single):
             settings["tokenizer_file_order"] = ["spm.model", "tokenizer.json"]
         else:
             settings["use_fast"] = True
+        if cfg["family"] == "qwen3":
+            settings.update(attn_implementation="sdpa", use_cache=False)
         base = Path(cfg["model"])
         if base.is_dir():
             result["local_base_sha256"] = {p.name: digest(p) for p in sorted(base.iterdir())
