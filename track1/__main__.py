@@ -53,6 +53,7 @@ def main():
         if name == "ensemble":
             cmd.add_argument("--run-dirs", nargs="+", type=Path, required=True)
             cmd.add_argument("--folds", type=positive, default=5)
+            cmd.add_argument("--calibrate-bias", action="store_true", help="按来源簇折外拟合三类对数偏置，支持单个 run")
             cmd.add_argument("--output", type=Path)
         if name == "predict":
             cmd.add_argument("--input", type=Path, required=True)
@@ -89,7 +90,7 @@ def main():
             cli.error("同一工作目录已有训练或评测进程")
         if args.action == "ensemble":
             result = build_ensemble(work, work / "raw/train.json", work / "split.json", args.run_dirs,
-                                    args.output or work / "ensemble.json", args.folds)
+                                    args.output or work / "ensemble.json", args.folds, calibrate_bias=args.calibrate_bias)
             print(json.dumps(result["metrics"], ensure_ascii=False))
             return
         if args.action == "freeze":

@@ -76,6 +76,19 @@ class Runs(unittest.TestCase):
         with patch.object(sys, "argv", ["track1", *map(str, args), "--work", str(self.work)]), redirect_stdout(StringIO()):
             main()
 
+    def assert_frozen_bias_predictions(self, spec):
+        rows = [dict(id=r["id"], text=r["text"]) for r in self.rows[:4]]
+        prediction = predict_target(self.work, spec, rows, CPU)
+        temperature_only = predict_target(self.work, dict(spec, bias=[0., 0., 0.]), rows, CPU)
+        adjusted = np.maximum(temperature_only, 1e-15) * np.exp(spec["bias"])
+        np.testing.assert_allclose(prediction, adjusted / adjusted.sum(axis=1, keepdims=True), rtol=1e-14)
+        self.assertFalse(np.array_equal(prediction, temperature_only))
+        for i, row in enumerate(rows):
+            self.assertEqual(predict_target(self.work, spec, [row], CPU).tobytes(), prediction[i].tobytes())
+        order = [2, 0, 3, 1]
+        self.assertEqual(predict_target(self.work, spec, [rows[i] for i in order], CPU).tobytes(),
+                         prediction[order].tobytes())
+
     def test_legacy_cache_global_winner_and_checkpoint_cadence(self):
         strong = self.make_run("legacy-xlm", np.eye(3)[self.labels], candidate="xlm-A")
         legacy_cfg = dict(family="linear", candidate="linear", seed=41, split=digest(self.split), version=1)
@@ -490,11 +503,14 @@ class Runs(unittest.TestCase):
         self.cli("freeze", "--ensemble", path)
         spec, fp = frozen(self.work)
         self.assertEqual(len(fp["members"]), 2)
+        self.assertNotIn("bias", spec)
+        self.assertTrue(all("bias" not in fold for fold in read(path)["folds"]))
         self.cli("blind", "--ensemble-spec", path)
         self.assertEqual(read(self.work / "blind.json")["frozen"], fp)
         path.unlink()
         rows = [{"text": r["text"], "id": i, "lang": None} for i, r in enumerate(self.rows)]
         p = predict_target(self.work, spec, rows, CPU)
+        self.assertEqual(p.tobytes(), predict_target(self.work, dict(spec, bias=[0., 0., 0.]), rows, CPU).tobytes())
         np.testing.assert_array_equal(p[::-1], predict_target(self.work, spec, rows[::-1], CPU))
         np.testing.assert_array_equal(p[:1], predict_target(self.work, spec, rows[:1], CPU))
         self.assertEqual(predict_one(rows[0]["text"], work=self.work), p[0].argmax())
@@ -515,3 +531,124 @@ class Runs(unittest.TestCase):
         for w, t in (([-1, 2], [1, 1]), ([.5]*2, [1, 0]), ([1], [1]), ([.5]*2, [1, float("nan")])):
             with self.assertRaises(ValueError):
                 validate_mix(w, t, 2)
+
+    def test_single_run_bias_cli_freeze_and_prediction_order(self):
+        raw = np.array([[.34, .07, .59], [.08, .52, .40], [.05, .06, .89]])[self.labels]
+        folder = self.make_run("biased", raw, candidate="xlm-B")
+        path = self.work / "ensemble.json"
+        with self.assertRaisesRegex(ValueError, "至少两个"):
+            self.cli("ensemble", "--run-dirs", folder)
+        self.cli("ensemble", "--run-dirs", folder, "--calibrate-bias")
+        doc = read(path)
+        self.assertEqual(doc["ensemble"]["method"], "calibrated_oof")
+        self.assertEqual(doc["metrics"]["calibrated_oof"]["macro_f1"], 1.)
+        self.cli("freeze", "--ensemble", path)
+        spec, fp = frozen(self.work)
+        self.assertEqual(fp["ensemble"], doc["ensemble"])
+        self.assertEqual(spec["weights"], [1.])
+        self.assertGreater(spec["bias"][0], 0.)
+        self.assertEqual(spec["bias"][2], 0.)
+
+        self.assert_frozen_bias_predictions(spec)
+        changed = dict(spec, bias=[0., 0., 0.])
+        write(path, changed)
+        with self.assertRaisesRegex(ValueError, "指纹"):
+            frozen(self.work, ensemble=path)
+        for bad in (None, [1., 0.], [0., 0., 1.], [0., "x", 0.]):
+            with self.subTest(bias=bad), self.assertRaisesRegex(ValueError, "偏置"):
+                write(path, dict(spec, bias=bad))
+                frozen(self.work, ensemble=path)
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "偏置"):
+                validate_mix([1.], [1.], 1, [0., bad, 0.])
+        del changed["bias"]
+        write(path, changed)
+        with self.assertRaisesRegex(ValueError, "成员"):
+            frozen(self.work, ensemble=path)
+
+    def test_multimodel_bias_oof_cluster_isolation_and_format_slice(self):
+        groups = read(self.source)
+        for group in groups:
+            group[FIELDS[0]] = "•  " + group[FIELDS[0]]
+        write(self.source, groups)
+        write(self.split, dict(read(self.split), source_sha256=digest(self.source)))
+        self.rows = dataset(self.source, self.split, "dev")
+        # 每个成员只能区分一种类别。两者都高估 HLT，并且每条概率可追溯到原行。
+        p = np.array([[.33, .04, .63], [.06, .12, .82], [.06, .12, .82]])[self.labels]
+        q = np.array([[.10, .08, .82], [.06, .35, .59], [.10, .08, .82]])[self.labels]
+        p += np.arange(len(p))[:, None] * np.array([.0001, -.0001, 0.])
+        q += np.arange(len(q))[:, None] * np.array([0., .0001, -.0001])
+        probs = np.stack([p, q])
+        normalized = np.roll(probs, 1, axis=1)
+        dirs = [self.make_run("first", p, normalized=normalized[0]),
+                self.make_run("second", q, normalized=normalized[1])]
+        with patch("track1.ensemble.calibrate", wraps=calibrate) as fit:
+            doc = build_ensemble(self.work, self.source, self.split, dirs, self.work / "ensemble.json",
+                                 folds=3, calibrate_bias=True)
+
+        oof, formatted, unadjusted = (np.empty_like(p) for _ in range(3))
+        held_count = np.zeros(len(p), dtype=int)
+        self.assertEqual(len(fit.call_args_list), 4)
+        for fold, call in zip(doc["folds"], fit.call_args_list[:-1], strict=True):
+            held = np.array([r["cluster"] in fold["held_out_clusters"] for r in self.rows])
+            held_count += held
+            np.testing.assert_array_equal(call.args[0], probs[:, ~held])
+            np.testing.assert_array_equal(call.args[1], self.labels[~held])
+            weights, temperatures, bias = (np.array(fold[k]) for k in ("weights", "temperatures", "bias"))
+            self.assertTrue((weights > 0).all())
+            self.assertAlmostEqual(weights.sum(), 1.)
+            self.assertEqual(bias[2], 0.)
+            for inputs, output in ((probs, oof), (normalized, formatted)):
+                scaled = inputs[:, held] ** (1 / temperatures[:, None, None])
+                mixture = (weights[:, None, None] * scaled / scaled.sum(axis=2, keepdims=True)).sum(axis=0)
+                adjusted = mixture * np.exp(bias)
+                output[held] = adjusted / adjusted.sum(axis=1, keepdims=True)
+                if inputs is normalized:
+                    unadjusted[held] = mixture
+        np.testing.assert_array_equal(held_count, np.ones(len(p)))
+        np.testing.assert_array_equal(fit.call_args.args[0], probs)
+        np.testing.assert_array_equal(fit.call_args.args[1], self.labels)
+        np.testing.assert_allclose([r["calibrated_oof"] for r in doc["dev_predictions"]], oof, rtol=1e-13)
+        report = doc["metrics"]["calibrated_oof"]
+        self.assertEqual(report["macro_f1"], 1.)
+        self.assertEqual(report["slices"]["format_normalized"], format_metrics(self.rows, oof, formatted))
+        self.assertNotEqual(report["slices"]["format_normalized"], format_metrics(self.rows, oof, unadjusted))
+        self.assertEqual(doc["ensemble"]["method"], "calibrated_oof")
+        self.assertEqual(doc["ensemble"]["bias"][2], 0.)
+        self.cli("freeze", "--ensemble", self.work / "ensemble.json")
+        self.assert_frozen_bias_predictions(frozen(self.work)[0])
+
+    def test_single_bias_recovers_empirical_nll_minimum(self):
+        counts = np.array([[6, 3, 1], [2, 5, 3], [2, 3, 5]])
+        observed = counts / counts.sum(axis=1, keepdims=True)
+        bias = np.array([1.2, -.7, 0.])
+        raw = (observed / np.exp(bias)) ** 1.7
+        raw /= raw.sum(axis=1, keepdims=True)
+        probs = np.repeat(raw, counts.sum(axis=1), axis=0)
+        labels = np.concatenate([np.repeat(np.arange(3), row) for row in counts])
+        params = calibrate([probs], labels, calibrate_bias=True)
+        np.testing.assert_allclose(params[1], [1.7], atol=1e-4)
+        np.testing.assert_allclose(params[2], bias, atol=1e-4)
+        np.testing.assert_allclose(mix([raw], *params), observed, atol=1e-5)
+
+    def test_bias_tie_freezes_equal_and_zero_bias_preserves_exact_zeros(self):
+        folder = self.make_run("perfect", np.eye(3)[self.labels])
+        path = self.work / "ensemble.json"
+        self.cli("ensemble", "--run-dirs", folder, "--calibrate-bias")
+        spec, _ = freeze(self.work, ensemble=path)
+        self.assertEqual(spec["method"], "equal")
+        self.assertEqual((spec["weights"], spec["temperatures"], spec["bias"]), ([1.], [1.], [0.]*3))
+        raw = np.array([[0., .2, .8]], dtype=np.float32)
+        for bias in (None, spec["bias"]):
+            self.assertEqual(mix([raw], [1.], [1.], bias).tobytes(), raw.astype(float).tobytes())
+
+    def test_v2_lock_requires_exact_commit_code_and_weights(self):
+        folder = self.make_run("frozen", np.eye(3)[self.labels])
+        _, fp = freeze(self.work, run_dir=folder)
+        lock = self.work / "freeze.json"
+        self.assertEqual(frozen(self.work)[1], fp)
+        for field in ("git_head", "code_sha256", "weights_sha256"):
+            with self.subTest(field=field):
+                write(lock, {**fp, field: "0" * len(fp[field])})
+                with self.assertRaisesRegex(ValueError, "指纹"):
+                    frozen(self.work)

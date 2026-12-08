@@ -85,10 +85,10 @@ def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=
         spec = saved.get("ensemble") if saved and run_dir is None else None
     if spec is not None:
         members = spec["members"]
-        if (spec["version"] != 1 or spec["split_sha256"] != split_hash or len(members) < 2
+        if (spec["version"] != 1 or spec["split_sha256"] != split_hash or len(members) < (1 if "bias" in spec else 2)
                 or len({m["run"] for m in members}) != len(members)):
             raise ValueError("融合成员或切分指纹不一致")
-        validate_mix(spec["weights"], spec["temperatures"], len(members))
+        validate_mix(spec["weights"], spec["temperatures"], len(members), spec.get("bias", (0., 0., 0.)))
         manifests = []
         for m in members:
             folder = run_path(work, m["run"])
