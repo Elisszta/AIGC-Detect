@@ -1,6 +1,6 @@
 # AIGCTrustDetect Track 1 campaign ledger
 
-Snapshot: **2026-12-08, Asia/Shanghai**. The best verified single system is **lexical-style, 0.94801 dev Macro-F1**. The three-member OOF blend scores **0.95380**. With class bias it reaches **0.95462 on full dev** and **0.95470 on the near-duplicate-filtered dev set**, the highest verified point estimates and a candidate for a second-seed check. Official results and the one-time frozen blind evaluation are pending. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Mac calibration and blend report](/tmp/mac-xlmb-blend.md)
+Snapshot: **2026-12-09, Asia/Shanghai**. The best verified single system is **`mdeberta-B-41-7a7abfc7299b`, 0.96206 dev Macro-F1** (2 epochs, `head_tail 512`, multiscale edit supervision), followed by **`lexical-context-41-85c9f51e76f5`, 0.95543** (CPU train-only 3-fold OOF stack). The Wave 2 four-member OOF ensemble (`lexical-context + mdeberta-B + xlm-A + xlm-B`) reaches **0.96735** with class bias (**+0.00529**, 95% CI **[+0.00235, +0.00825]** vs `mdeberta-B`) and **0.96554** without bias (format-normalized **0.96616** / **0.96554** with only 17 / 4 flips). **`bge-m3-B-41-398493d10bce`** (`contiguous 1,536`, LoRA r=16) scored **0.95638** in Epoch 1 and is finishing Epoch 2 on the RTX 3080 Ti. Official results and the one-time frozen blind evaluation remain pending/sealed. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Remote Wave 2 status](/tmp/gpu_REMOTE_STATUS.md)
 
 ## Data and split
 
@@ -39,9 +39,15 @@ The independent audit applied macOS NaturalLanguage to head, middle, and tail te
 | `2214d98eaf5e8efb51940b0bbd680ee2f93ae9b4` | Full-document lexical and style candidates with artifact integrity checks |
 | `3892e229b3e740c248414b475476dc23b547cca8` | BGE-M3, mDeBERTa, gradient checkpointing, and multiscale edit supervision |
 | `6b4e1666510bd6485facfedb3339fdf517d8833a` | Campaign ledger and system-paper draft. This clean checkout also served as the Wave 2 probe and launch baseline. |
+| `bfbad95` | Campaign ledger update with `xlm-B` calibration and Wave 2 CUDA micro-probes |
+| `3a8d1e7` | Pure-GQA SDPA causal decoder family `qwen3-A/B` (`Qwen/Qwen3-4B-Base`, NF4+LoRA, 4-quartile pooling) and finite-tensor weight checks |
+| `8488db5` | Opt-in OOF 3-class log-bias calibration (`--calibrate-bias`) in `track1/ensemble.py` and `track1/freeze.py` |
+| `2810deb` | Reproducible `research/lexical_v2_probe.py` study script |
+| `f58bc6a` | Production `lexical-context` (`track1/context_stack.py`: train-only 3-fold cluster OOF stack of LR C=64, calibrated LinearSVC, and 253-feature burstiness/positional-drift HGBDT with 62-dim context meta-learner) |
 
 - **`check-gpu` PASS** on WSL2, **NVIDIA GeForce RTX 3080 Ti**, 12.0 GiB, CUDA 12.8. The real Qwen3.5-4B-Base NF4/LoRA check ran three optimization steps and resumed from a saved checkpoint. Resume peak **4.90 GiB**, total check runtime **16.4 s**, including base model load. The check used four windows of up to 96 tokens. The raw record is `gpu:~/AIGC-Detect/work/run_live.log`, lines 170–187. [GPU check scope and estimates](/tmp/mac-blend-strategy.md) · [Run instructions](../README.md)
-- CPU regression evidence at the latest backbone change comprises 42 passing unit tests and 11 smoke runs, including synthetic checkpoint recovery. Archived local mock prediction files and smoke logs provide an earlier replay reference. [Backbone acceptance](/tmp/codex-long-backbones.md) · [CPU smoke log](../work/locked-smoke.log) · [Mock output](../work/mock-submission.json) · [Reordered mock output](../work/mock-submission-shuffled.json)
+- **Offline SHA-256 cached pretrained backbones on `gpu`** (`HF_HUB_OFFLINE=1`): `Qwen/Qwen3.5-4B-Base` (`1001bb4d`), `FacebookAI/xlm-roberta-base` (`e73636d4`), `FacebookAI/xlm-roberta-large` (`c23d21b0`), `BAAI/bge-m3` (`5617a9f6`), `microsoft/mdeberta-v3-base` (`a0484667`), and `Qwen/Qwen3-4B-Base` (`906bfd4b`).
+- CPU regression evidence at `f58bc6a` comprises **57 unit tests** (56 passing + 1 CUDA-only skipped on Mac) and full CPU smoke runs with zero new wheels added to `pyproject.toml`/`uv.lock`. [Backbone acceptance](/tmp/codex-long-backbones.md) · [CPU smoke log](../work/locked-smoke.log) · [Mock output](../work/mock-submission.json) · [Reordered mock output](../work/mock-submission-shuffled.json)
 
 ### Qwen-A throughput and CUDA recovery
 
@@ -61,7 +67,35 @@ On **`6b4e166`**, seven long-backbone tests passed in 8.505 s and the offline pr
 
 The BGE-M3 median was 685.5 effective tokens per document at either cap. Only **2/80** hit the 1,536-token cap, the probe's truncation indicator. Peak allocated and reserved memory are PyTorch high-water marks. Minimum free memory is device-wide, sampled every 250 ms. The OOM row covers the partial attempt. Epoch estimates extrapolate through the synchronized tenth update to 46,086 documents and exclude initialization, production checkpoint writes and dev evaluation. Probe artifacts are under `gpu:/tmp/gpu-probe-lztWt2T5`.
 
-**`mdeberta-B-41-7a7abfc7299b` was active** at the 18:46:22 +08:00 report. It started at **18:42:00 +08:00** for **2 epochs**, seed 41, 512-token head-tail layout and the probe training settings. It was the fastest passing fallback with at least 1.2 GiB headroom. The BGE-M3 probes fell short of the combined launch criteria. Step 1 logged 2.31 docs/s and 1,109 effective tokens/s, and step 5 logged 4.81 docs/s and 2,376 effective tokens/s. The step-5 device snapshot showed 7,437 MiB used, 4,648 MiB free and 34% utilization. The run directory is `gpu:~/AIGC-Detect/work/runs/mdeberta-B-41-7a7abfc7299b/`. The log is `work/run_wave2.log` and the PID file is `work/run_wave2.pid`. The detached wrapper was 597044 and the training worker was 597053. See `gpu:/tmp/gpu-wave2-launch.md`.
+**`mdeberta-B-41-7a7abfc7299b` completed both epochs** (11,522 optimizer updates, surviving a host restart via atomic 100-step `resume.pt` with zero lost progress): Epoch 1 scored **0.95384** and Epoch 2 finalized at **0.96206** dev Macro-F1. Immediately afterward, `gpu/t2b` automatically launched **`bge-m3-B-41-398493d10bce`** (`contiguous 1,536` tokens, BF16 + LoRA r=16, `grad-checkpointing`, `multiscale`, `cosine`, 2 epochs), which scored **0.95638** in Epoch 1 and is running Epoch 2 at ~3.96 docs/s.
+
+### Wave 2 verified milestones (`lexical-context`, `mdeberta-B`, and 4-member OOF ensemble)
+
+All Wave 2 entries use the same **5,757-text / 1,887-cluster** development split (`7c777eb6...`), seed **41**, and strict train-only base fitting (blind split remains sealed). `lexical-context` uses internal 3-fold train-cluster OOF stacking (`LR C=64`, calibrated `LinearSVC`, and 253-dim burstiness/positional-drift `HGBDT`) with zero development fitting. The Wave 2 OOF ensemble combines `lexical-context` (weight 0.365 / 0.407), `mdeberta-B` (0.547 / 0.542), `xlm-A` (0.066 / 0.037), and `xlm-B` (0.022 / 0.015). [mDeBERTa metrics](/tmp/mdebertaB_metrics.json) · [lexical-context metrics](/tmp/lexical_context_metrics.json) · [Wave 2 bias](/tmp/ensemble_wave2.json) · [Wave 2 no-bias](/tmp/ensemble_wave2_nobias.json)
+
+| System | Dev Macro-F1 | HWT F1 | LGT F1 | HLT F1 | HLT recall | Short / Long F1 | Light HLT recall | Format-norm F1 (flips) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lexical-context` (CPU stack) | **0.95543** | 0.94442 | 0.98730 | 0.93456 | 0.92652 | 0.94690 / **0.95546** | 0.84267 | 0.95197 (72) |
+| `mdeberta-B` (2ep, 512 head-tail) | **0.96206** | 0.94889 | 0.99300 | 0.94430 | 0.94528 | **0.97107** / 0.94465 | **0.87931** | 0.96188 (**2**) |
+| `bge-m3-B` (1536 contig, **Ep 1 only**) | 0.95638 | — | — | — | — | — | — | Ep 2 active |
+| Wave 2 OOF (no bias) | **0.96554** | 0.95373 | 0.99300 | 0.94990 | 0.94841 | 0.97181 / 0.94981 | 0.89224 | 0.96554 (**4**) |
+| Wave 2 OOF (`--calibrate-bias`) | **0.96735** | **0.95594** | **0.99426** | **0.95186** | 0.94789 | 0.97017 / **0.95474** | 0.87284 | **0.96616** (17) |
+
+| Wave 2 per-language Macro-F1 | ar (963) | de (957) | en (939) | fr (957) | pt (972) | zh (960) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lexical-context` | 0.96362 | 0.94139 | 0.96792 | 0.96435 | 0.96703 | 0.92909 |
+| `mdeberta-B` | 0.96352 | 0.94244 | 0.97758 | 0.96343 | 0.96392 | **0.96136** |
+| Wave 2 OOF (no bias) | 0.96460 | 0.95078 | **0.97971** | 0.96968 | 0.96803 | 0.96032 |
+| Wave 2 OOF (`--calibrate-bias`) | **0.97198** | **0.95193** | 0.97546 | **0.97393** | **0.97015** | 0.96047 |
+
+- **Paired source-cluster bootstrap (Wave 2 vs references)**:
+  - Wave 2 bias vs `mdeberta-B`: **+0.00529**, 95% CI **[+0.00235, +0.00825]**; vs `linear`: **+0.06949** **[+0.06185, +0.07690]**.
+  - Wave 2 no-bias vs `mdeberta-B`: **+0.00348**, 95% CI **[+0.00156, +0.00574]**.
+  - Wave 2 bias minus no-bias: **+0.00181**, 95% CI **[−0.00063, +0.00442]**.
+- **Residual error analysis of Wave 2 bias (188 errors / 5,757 = 3.27%)**:
+  - **88.3% (166/188)** are `HWT ↔ HLT` boundary errors (`72 HWT→HLT`, `94 HLT→HWT`; only 22 total errors involve `LGT`, which sits at **0.99426 F1**). Zero identical HWT/HLT pairs occur among errors.
+  - **56.0% (93/166)** of `HWT ↔ HLT` errors exceed 2,200 characters (~>512 tokens, where `mdeberta-B` truncates the document middle), and **German (`de`, 46 errors, 0.95193 F1)** has a median error length of **3,241 characters** with **27/46 (59%)** in the long quartile (`≥3,108 chars`).
+  - **59/100** HLT misses fall in the light-edit Q1 quartile (`≤0.02447`), including **38/100** ultra-light edits (`≤0.01`); **56/188 (30%)** of all errors are close calls (`prob margin < 0.20`). This directly motivates adding full-context **1,536-token `bge-m3-B`** and pure-SDPA causal **`Qwen3-4B-Base` (`qwen3-B`)** in Wave 3.
 
 ## Verified development experiments
 
@@ -213,14 +247,14 @@ On this population, linear → lexical-style raises HLT recall **0.81000 → 0.9
 
 | Comparison | Status and evidence to record |
 | --- | --- |
-| XLM-R A/B and BGE-M3 / mDeBERTa / Qwen3.5-4B | **Seed-41 XLM-R A/B dev comparison complete.** Wave 2 micro-probes and mDeBERTa launch are recorded above. mDeBERTa dev results and full BGE-M3 training are pending. Qwen-A has throughput and failure diagnostics. Matched contiguous versus head-tail comparisons and per-language truncation are pending. |
+| XLM-R A/B, mDeBERTa, BGE-M3, and Qwen3-4B | **Wave 2 complete (`mdeberta-B 0.96206`, `lexical-context 0.95543`, Wave 2 OOF `0.96735`).** `bge-m3-B` (`contiguous 1,536`) scored `0.95638` in Epoch 1 and is finishing Epoch 2. `Qwen3-4B-Base` (`qwen3-B`, pure GQA SDPA) is implemented, SHA-cached, and queued for Wave 3 after `bge-m3-B` (replacing slow DeltaNet `Qwen3.5-4B-Base` fallback). Matched second seeds (seed 73) for top neural backbones remain queued. |
 | Edit extent and fragment order | **Pending.** Match backbone, token budget and training steps for class-only, edit extent, edit plus order, and shuffled-order runs. Compare n-gram 1–3 versus multiscale 1–7. Test the order gain against both controls on two seeds. |
 | ru/es coverage and augmentation | **Pending.** Review real-language support, use train-derived, parent-cluster-isolated translation stress panels, and record provenance and performance separately. |
 | Final system vs best single | **Pending freeze.** Seed-41 filtered blend diagnostics are recorded above. Archive the second-seed comparison, any format-normalized neural predictions, and the final member/calibrator choice. |
 
 ## Official schedule and platform
 
-Status from the **2026-12-08 official check**. The team registration form was submitted per the local record. Organizer-side eligibility and any platform account binding are pending. Both test files remain unpublished. The platform and results entry URL, daily and total attempts, effective-submission selection, packaging rules and official scoring script are unpublished. Codabench is under consideration. Under the proposed scoring protocol, Phase 1 returns diagnostic Macro-F1, Phase 2 scores stay hidden until close, and only Phase 2 counts for the final rank. The proposed `prediction.json` is a UTF-8 array of unchanged IDs and integer labels. [Official check](/tmp/codex-official-check.md) · [Official evaluation](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1#evaluation)
+Status from the **2026-12-09 official check** (latest repo commit `6eefc48202`, Second CFP wording update only; releases remain `['task1-training-v1']`). The team registration form was submitted per the local record. Organizer-side eligibility and any platform account binding are pending. Both test files remain unpublished. The platform and results entry URL, daily and total attempts, effective-submission selection, packaging rules and official scoring script are unpublished. Codabench is under consideration. Under the proposed scoring protocol, Phase 1 returns diagnostic Macro-F1, Phase 2 scores stay hidden until close, and only Phase 2 counts for the final rank. The proposed `prediction.json` is a UTF-8 array of unchanged IDs and integer labels. [Official check](/tmp/codex-official-check.md) · [Official evaluation](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1#evaluation)
 
 | Event | Official window or deadline | Beijing time and status |
 | --- | --- | --- |

@@ -6,7 +6,7 @@
 
 ## Abstract
 
-Distinguishing LLM-refined writing from fully human or generated text requires evidence about edits that may leave the original document largely intact. We study full-document lexical and stylometric features and a multilingual encoder on the official AIGCTrustDetect Track 1 data. A lexical–stylometric mixture reaches **0.94801** development Macro-F1. Source-cluster out-of-fold calibration with XLM-R raises this to **0.95256** (paired gain **+0.00455**, 95% CI **[+0.00191, +0.00749]**). A stricter near-duplicate audit leaves 5,700 development texts, on which the mixture scores **0.94749**. Russian and Spanish are effectively unrepresented in the audited development data. [TBD] Final system and independent results.
+Distinguishing LLM-refined writing from fully human or generated text requires evidence about edits that may leave the original document largely intact. We study full-document lexical, burstiness/positional-drift stylometric stacking, and long-context multilingual neural models supervised with multiscale edit extent on the official AIGCTrustDetect Track 1 data. A train-only 3-fold source-cluster lexical–stylometric context stack (`lexical-context`) reaches **0.95543** development Macro-F1 on CPU, while a 2-epoch `mDeBERTa-v3-base` model with `head_tail` 512-token input and multiscale edit supervision reaches **0.96206**. Source-cluster out-of-fold calibration combining `lexical-context`, `mDeBERTa-v3-base`, and XLM-R raises development Macro-F1 to **0.96735** with class bias (**0.96554** without bias; paired gain **+0.00529**, 95% CI **[+0.00235, +0.00825]** over `mDeBERTa-v3-base`) and remains **0.96616** after format normalization (only 17/5,757 label flips). Long-context `BGE-M3` (1,536 contiguous tokens) and pure-SDPA causal `Qwen3-4B-Base` runs are in progress to close the residual long-document and light-edit `HWT ↔ HLT` error gap. Russian and Spanish are effectively unrepresented in the audited development data. [TBD] Final Wave 3/4 system, second-seed checks, and independent blind/official results.
 
 ## 1. Introduction
 
@@ -22,9 +22,9 @@ The Russian proxy has one dev group, a Portuguese triplet with Cyrillic quoted m
 
 ## 3. System Architecture
 
-**Full-document branch.** Multinomial logistic regression uses case-preserving character 2–6-grams and lowercase Unicode word 1–2-grams. We fit document-frequency filtering and TF-IDF on train. A histogram gradient-boosting model uses 110 stylometric features, including length, script and punctuation counts, entropy, and document structure. Lexical-style mixes their class probabilities at **0.65 / 0.35**.
+**Full-document branch.** Multinomial logistic regression uses case-preserving character 2–6-grams and lowercase Unicode word 1–2-grams with train-only TF-IDF filtering. Our `lexical-style` baseline mixes logistic regression with a 110-feature histogram gradient-boosting (HGBDT) model at **0.65 / 0.35**. Our upgraded `lexical-context` branch performs strict train-only 3-fold source-cluster OOF stacking across logistic regression ($C=64$), calibrated `LinearSVC`, and a 253-feature burstiness and positional-drift HGBDT model, fused by a 62-dimensional context meta-learner without touching development data.
 
-**Contextual branch.** The current neural baseline, xlm-A, fine-tunes XLM-R-base on four windows of up to 96 tokens. Long-input candidates are BGE-M3 with LoRA at 512–2,048 tokens, mDeBERTa-v3-base as a 384–512-token comparison, and the Qwen3.5-4B-Base text backbone with NF4 and LoRA at 384–1,536 tokens. We plan matched visible-token comparisons of contiguous and head–tail inputs, with gradient checkpointing for longer runs. [XLM-R](https://aclanthology.org/2020.acl-main.747/) · [BGE-M3](https://arxiv.org/abs/2402.03216) · [mDeBERTa-v3](https://huggingface.co/microsoft/mdeberta-v3-base) · [Qwen3.5-4B-Base](https://huggingface.co/Qwen/Qwen3.5-4B-Base) · [QLoRA](https://arxiv.org/abs/2305.14314)
+**Contextual branch.** Our initial neural baseline (`xlm-A/B`) fine-tunes `XLM-R-base` on four windows of up to 96 tokens. To eliminate heavy mid-document truncation, we evaluate `mDeBERTa-v3-base` (`head_tail` 512 tokens, full FP32 weights with native SentencePiece normalization parity), `BGE-M3` (`contiguous` 1,536 tokens with BF16 + LoRA $r=16$ and non-reentrant gradient checkpointing), and pure-GQA SDPA causal `Qwen3-4B-Base` (NF4 + LoRA with 4-quartile positional pooling, replacing `Qwen3.5-4B-Base` after measuring pure-PyTorch DeltaNet fallback at 0.14 docs/s without custom kernels). [XLM-R](https://aclanthology.org/2020.acl-main.747/) · [BGE-M3](https://arxiv.org/abs/2402.03216) · [mDeBERTa-v3](https://huggingface.co/microsoft/mdeberta-v3-base) · [Qwen3-4B-Base](https://huggingface.co/Qwen/Qwen3-4B-Base) · [QLoRA](https://arxiv.org/abs/2305.14314)
 
 **Training-only edit supervision.** An auxiliary regression head supplements three-way cross-entropy. Targets are 0 for HWT, 1 for LGT, and one minus weighted cosine similarity between the HLT and its paired human original for HLT. The multiscale variant weights normalized character n-gram count cosines by order for \(n=1,\ldots,7\), renormalizing over orders available in both texts. Identical normalized HWT/HLT pairs are masked for the auxiliary loss. A second ablation adds fragment-pair order targets derived from source anchors and compares real and shuffled targets under matched budgets. Prediction consumes only the input document.
 
@@ -34,16 +34,20 @@ The Russian proxy has one dev group, a Portuguese triplet with Cyrillic quoted m
 
 The development set has 1,887 source clusters. Training seed is 41. XLM-R uses one epoch and an effective batch of eight documents. Macro-F1 averages the three class F1 scores. Full-dev comparisons use 1,000 paired source-cluster bootstrap draws. The filtered lexical diagnostic uses 20,000.
 
-| System | Dev Macro-F1 | HLT F1 |
-| --- | ---: | ---: |
-| Character TF-IDF linear | 0.89786 | 0.85112 |
-| XLM-R-base, classification only | 0.92357 | 0.89284 |
-| Full-document lexical | 0.94350 | 0.92021 |
-| Lexical-style | 0.94801 | 0.92438 |
-| Lexical-style + xlm-A, equal weights | 0.94430 | 0.92103 |
-| Lexical-style + xlm-A, calibrated OOF | **0.95256** | **0.93132** |
+| System | Dev Macro-F1 | HLT F1 | Long F1 | Format-norm F1 |
+| --- | ---: | ---: | ---: | ---: |
+| Character TF-IDF linear | 0.89786 | 0.85112 | 0.91052 | 0.89136 |
+| XLM-R-base, class-only (`xlm-A`, 4×96) | 0.92357 | 0.89284 | 0.89638 | — |
+| XLM-R-base, edit-supervised (`xlm-B`, raw / OOF bias) | 0.90750 / 0.93760 | 0.87669 / 0.90782 | 0.88241 / 0.91949 | — |
+| Full-document lexical | 0.94350 | 0.92021 | 0.94570 | 0.94216 |
+| Lexical-style (110-feature HGBDT) | 0.94801 | 0.92438 | 0.94723 | 0.93961 |
+| `lexical-context` (train-only 3-fold OOF stack) | 0.95543 | 0.93456 | **0.95546** | 0.95197 |
+| `mdeberta-B` (2ep, 512 head-tail, multiscale) | 0.96206 | 0.94430 | 0.94465 | 0.96188 |
+| `bge-m3-B` (1,536 contig, LoRA r=16, **Ep 1 only**) | 0.95638 | — | — | Ep 2 active |
+| Wave 2 OOF (`lexical-context + mdeberta-B + xlm-A/B`, no bias) | 0.96554 | 0.94990 | 0.94981 | 0.96554 |
+| Wave 2 OOF (`lexical-context + mdeberta-B + xlm-A/B`, bias) | **0.96735** | **0.95186** | 0.95474 | **0.96616** |
 
-On filtered development, the linear, lexical, and lexical-style scores are **0.89738**, **0.94293**, and **0.94749**. The last improves on linear by **+0.05011** (95% CI **[+0.04262, +0.05764]**). Its gain over lexical alone is **+0.00456** (95% CI **[−0.00017, +0.00920]**). Adding linear to the OOF blend yields 0.95290, a gain of +0.00034 over two members (95% CI [−0.00088, +0.00173]).
+On full development, Wave 2 OOF with class bias improves over `mdeberta-B` by **+0.00529** (95% CI **[+0.00235, +0.00825]**) and over `linear` by **+0.06949** (95% CI **[+0.06185, +0.07690]**); without class bias the gain over `mdeberta-B` is **+0.00348** (95% CI **[+0.00156, +0.00574]**). On the 5,700-text near-duplicate-filtered development slice, earlier linear, lexical, and lexical-style scores are **0.89738**, **0.94293**, and **0.94749** (+0.05011 over linear, 95% CI **[+0.04262, +0.05764]**), and `lexical-context` reaches **0.95498**.
 
 | Remaining comparison | Result field |
 | --- | --- |
@@ -54,9 +58,9 @@ On filtered development, the linear, lexical, and lexical-style scores are **0.8
 
 ## 5. Error Analysis
 
-On 960 Chinese development texts, Macro-F1 is **0.81562** for linear, **0.90807** for lexical-style, and **0.92376** for the calibrated blend. Many HLT errors preserve distinctive document structure. Overall HLT→HWT errors fall from **264** (linear) to **130** (lexical-style) to **124** (blend). HLT→LGT falls from **100** to **47** to **39**. For the 464 light-HLT examples defined by the bottom training edit-distance quartile, recall rises **0.70905 → 0.80819 → 0.81466**. Only eight Chinese HLT texts fall in this global light quartile, so Chinese and aggregate light-edit scores probe different populations.
+On 960 Chinese development texts, Macro-F1 rises from **0.81562** (`linear`) and **0.92909** (`lexical-context`) to **0.96136** (`mdeberta-B`) and **0.96047** (Wave 2 OOF bias). Across all 5,757 development documents, Wave 2 reduces total errors to **188 (3.27%)**, with LGT F1 reaching **0.99426** (only 22 errors involve LGT). The remaining **166 errors (88.3%)** lie strictly on the `HWT ↔ HLT` boundary (`72 HWT→HLT`, `94 HLT→HWT`, zero identical pairs). Of those 166 boundary errors, **93 (56.0%)** exceed 2,200 characters (~512 tokens, exceeding `mdeberta-B`'s window); German (`de`, 0.95193 Macro-F1 vs 0.970–0.975 for `ar/en/fr/pt`) shows the sharpest truncation effect, with a median error length of **3,241 characters** and **27/46** errors in the long quartile. Furthermore, **59/100** HLT misses occur in the bottom edit-distance quartile (`≤0.02447`, including **38** ultra-light edits `≤0.01`), where light-HLT recall reaches **0.87284** (bias) / **0.89224** (no bias) vs **0.70905** for `linear`.
 
-With fixed weights, applying NFKC, list-prefix removal, and whitespace collapse reduces full-dev Macro-F1 from **0.89786 to 0.89136** for linear, **0.94350 to 0.94216** for lexical, and **0.94801 to 0.93961** for lexical-style. The style mixture changes 133 decisions. Chinese linear Macro-F1 falls from **0.81562 to 0.77643**. [TBD] Normalized neural and ensemble results.
+With fixed weights, applying NFKC, list-prefix removal, and whitespace collapse leaves `mdeberta-B` virtually invariant (**0.96206 → 0.96188**, only **2** label flips = 0.035%), Wave 2 no-bias at **0.96554 → 0.96554** (**4** flips = 0.069%), and Wave 2 bias at **0.96735 → 0.96616** (**17** flips = 0.295%), compared with 133 flips for `lexical-style` (**0.94801 → 0.93961**) and 108 flips for `linear` (**0.89786 → 0.89136**). [TBD] Wave 3 (`bge-m3-B` 1,536 + `qwen3-B`) and final frozen blind analysis.
 
 ## Limitations
 
