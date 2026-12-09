@@ -1,6 +1,6 @@
 # AIGCTrustDetect Track 1 campaign ledger
 
-Snapshot: **2026-12-09, Asia/Shanghai**. The best verified single system is **`mdeberta-B-41-7a7abfc7299b`, 0.96206 dev Macro-F1** (2 epochs, `head_tail 512`, multiscale edit supervision), followed by **`lexical-context-41-85c9f51e76f5`, 0.95543** (CPU train-only 3-fold OOF stack). The Wave 2 four-member OOF ensemble (`lexical-context + mdeberta-B + xlm-A + xlm-B`) reaches **0.96735** with class bias (**+0.00529**, 95% CI **[+0.00235, +0.00825]** vs `mdeberta-B`) and **0.96554** without bias (format-normalized **0.96616** / **0.96554** with only 17 / 4 flips). **`bge-m3-B-41-398493d10bce`** (`contiguous 1,536`, LoRA r=16) scored **0.95638** in Epoch 1 and is finishing Epoch 2 on the RTX 3080 Ti. Official results and the one-time frozen blind evaluation remain pending/sealed. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Remote Wave 2 status](/tmp/gpu_REMOTE_STATUS.md)
+Snapshot: **2026-12-09 (evening), Asia/Shanghai**. The best verified single system is **`bge-m3-B-41-398493d10bce`, 0.96975 dev Macro-F1** (2 epochs, `contiguous 1,536`, BF16+LoRA r=16, multiscale edit supervision, **0/5,757 format-norm flips**), surpassing the entire Wave 2 ensemble (`0.96735`). The **Wave 3 five-member OOF ensemble** (`bge-m3-B + mdeberta-B + lexical-context + xlm-A + xlm-B`) reaches **0.97235 without bias** (**+0.00259**, 95% CI **[+0.00033, +0.00487]** vs `bge-m3-B`; **+0.00681** **[+0.00296, +0.01063]** vs Wave 2 no-bias; format-normalized **0.97252** with only 5 flips) and **0.97098 with bias**. **`qwen3-B-41-e404cc9697f6`** (`Qwen/Qwen3-4B-Base`, pure-GQA SDPA, `contiguous 1,536`, NF4+LoRA r=16, 1 epoch) passed CUDA micro-probes (**1.217 docs/s**, **5.707 GiB free VRAM**) and is training detached on the RTX 3080 Ti. Official results and the one-time frozen blind evaluation remain pending/sealed. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Remote Wave 3 status](/tmp/gpu_REMOTE_STATUS.md)
 
 ## Data and split
 
@@ -96,6 +96,31 @@ All Wave 2 entries use the same **5,757-text / 1,887-cluster** development split
   - **88.3% (166/188)** are `HWT ↔ HLT` boundary errors (`72 HWT→HLT`, `94 HLT→HWT`; only 22 total errors involve `LGT`, which sits at **0.99426 F1**). Zero identical HWT/HLT pairs occur among errors.
   - **56.0% (93/166)** of `HWT ↔ HLT` errors exceed 2,200 characters (~>512 tokens, where `mdeberta-B` truncates the document middle), and **German (`de`, 46 errors, 0.95193 F1)** has a median error length of **3,241 characters** with **27/46 (59%)** in the long quartile (`≥3,108 chars`).
   - **59/100** HLT misses fall in the light-edit Q1 quartile (`≤0.02447`), including **38/100** ultra-light edits (`≤0.01`); **56/188 (30%)** of all errors are close calls (`prob margin < 0.20`). This directly motivates adding full-context **1,536-token `bge-m3-B`** and pure-SDPA causal **`Qwen3-4B-Base` (`qwen3-B`)** in Wave 3.
+
+### Wave 3 verified milestones (`bge-m3-B` 1,536, 5-member OOF ensemble, and `Qwen3-4B-Base` launch)
+
+**`bge-m3-B-41-398493d10bce`** completed both epochs (11,522 updates, Epoch 1 `0.95638` → Epoch 2 **`0.96975`**) at 2026-12-09 17:23:24 CST, directly closing the Wave 2 long-document gap (`long` Macro-F1 `0.94465 → 0.96579`, **+2.11 pp** over `mdeberta-B`) with **0/5,757 format-normalization flips**. [BGE-M3 metrics](/tmp/bgem3B_metrics.json) · [Remote Wave 3 report](/tmp/gpu_REMOTE_STATUS.md)
+
+| System | Dev Macro-F1 | HWT F1 | LGT F1 | HLT F1 | HLT recall | Short / Long F1 | Light HLT recall | Format-norm F1 (flips) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bge-m3-B` (2ep, 1536 contig, LoRA r=16) | **0.96975** | 0.95709 | **0.99636** | 0.95580 | **0.96352** | 0.97506 / **0.96579** | **0.90733** | 0.96975 (**0**) |
+| Wave 3 OOF (`--calibrate-bias`, 5 members) | 0.97098 | 0.95913 | **0.99662** | 0.95720 | 0.95571 | 0.97219 / 0.96496 | 0.89009 | 0.97150 (3) |
+| Wave 3 OOF (**no bias**, 5 members) | **0.97235** | **0.96115** | 0.99636 | **0.95952** | **0.96352** | **0.97702** / 0.96500 | 0.90086 | **0.97252** (**5**) |
+
+| Wave 3 per-language Macro-F1 | ar (963) | de (957) | en (939) | fr (957) | pt (972) | zh (960) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bge-m3-B` (single model) | **0.97507** | 0.95076 | 0.97547 | 0.97180 | 0.97942 | **0.96560** |
+| Wave 3 OOF (bias) | 0.97403 | **0.95706** | 0.97761 | **0.97703** | 0.97738 | 0.96250 |
+| Wave 3 OOF (**no bias**) | 0.97505 | 0.95602 | **0.98079** | 0.97702 | **0.98045** | 0.96454 |
+
+- **Paired source-cluster bootstrap (Wave 3 no-bias vs references)**:
+  - Wave 3 no-bias vs `bge-m3-B`: **+0.00259**, 95% CI **[+0.00033, +0.00487]** (strictly positive); vs `linear`: **+0.07448** **[+0.06701, +0.08204]**.
+  - Wave 3 no-bias vs Wave 2 no-bias: **+0.00681**, 95% CI **[+0.00296, +0.01063]**.
+  - Wave 3 bias minus no-bias: **−0.00137**, 95% CI **[−0.00364, +0.00072]** (unbiased calibration is both simpler and higher scoring).
+- **`Qwen/Qwen3-4B-Base` (`qwen3-B`) CUDA micro-probe & detached launch (2026-12-09 18:51 CST)**:
+  - `1,024` tokens: **1.292 docs/s**, **6.080 GiB** min free VRAM, ~9.91 h/epoch.
+  - `1,536` tokens: **1.217 docs/s** (~8.7× faster than DeltaNet `Qwen3.5-4B` fallback), **5.707 GiB** min free VRAM, ~10.52 h/epoch.
+  - Launched **`qwen3-B-41-e404cc9697f6`** (`contiguous 1,536`, NF4+LoRA r=16, `grad-checkpointing`, `multiscale`, `cosine`, 1 epoch, seed 41) detached (`gpu/t2t`, `work/run_qwen3.log`), verified past update 300.
 
 ## Verified development experiments
 
@@ -247,7 +272,7 @@ On this population, linear → lexical-style raises HLT recall **0.81000 → 0.9
 
 | Comparison | Status and evidence to record |
 | --- | --- |
-| XLM-R A/B, mDeBERTa, BGE-M3, and Qwen3-4B | **Wave 2 complete (`mdeberta-B 0.96206`, `lexical-context 0.95543`, Wave 2 OOF `0.96735`).** `bge-m3-B` (`contiguous 1,536`) scored `0.95638` in Epoch 1 and is finishing Epoch 2. `Qwen3-4B-Base` (`qwen3-B`, pure GQA SDPA) is implemented, SHA-cached, and queued for Wave 3 after `bge-m3-B` (replacing slow DeltaNet `Qwen3.5-4B-Base` fallback). Matched second seeds (seed 73) for top neural backbones remain queued. |
+| XLM-R A/B, mDeBERTa, BGE-M3, and Qwen3-4B | **Wave 3 complete (`bge-m3-B 0.96975`, Wave 3 no-bias OOF `0.97235`).** `Qwen3-4B-Base` (`qwen3-B`, `contiguous 1,536`, 1 epoch, 1.217 docs/s, 5.71 GiB free) is actively training overnight (`gpu/t2t`). Matched second seeds (seed 73) for top neural backbones and `ru`/`es` zero-shot stress testing / augmentation are queued next. |
 | Edit extent and fragment order | **Pending.** Match backbone, token budget and training steps for class-only, edit extent, edit plus order, and shuffled-order runs. Compare n-gram 1–3 versus multiscale 1–7. Test the order gain against both controls on two seeds. |
 | ru/es coverage and augmentation | **Pending.** Review real-language support, use train-derived, parent-cluster-isolated translation stress panels, and record provenance and performance separately. |
 | Final system vs best single | **Pending freeze.** Seed-41 filtered blend diagnostics are recorded above. Archive the second-seed comparison, any format-normalized neural predictions, and the final member/calibrator choice. |

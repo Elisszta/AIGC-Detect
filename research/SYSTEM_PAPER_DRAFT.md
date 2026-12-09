@@ -6,7 +6,7 @@
 
 ## Abstract
 
-Distinguishing LLM-refined writing from fully human or generated text requires evidence about edits that may leave the original document largely intact. We study full-document lexical, burstiness/positional-drift stylometric stacking, and long-context multilingual neural models supervised with multiscale edit extent on the official AIGCTrustDetect Track 1 data. A train-only 3-fold source-cluster lexical–stylometric context stack (`lexical-context`) reaches **0.95543** development Macro-F1 on CPU, while a 2-epoch `mDeBERTa-v3-base` model with `head_tail` 512-token input and multiscale edit supervision reaches **0.96206**. Source-cluster out-of-fold calibration combining `lexical-context`, `mDeBERTa-v3-base`, and XLM-R raises development Macro-F1 to **0.96735** with class bias (**0.96554** without bias; paired gain **+0.00529**, 95% CI **[+0.00235, +0.00825]** over `mDeBERTa-v3-base`) and remains **0.96616** after format normalization (only 17/5,757 label flips). Long-context `BGE-M3` (1,536 contiguous tokens) and pure-SDPA causal `Qwen3-4B-Base` runs are in progress to close the residual long-document and light-edit `HWT ↔ HLT` error gap. Russian and Spanish are effectively unrepresented in the audited development data. [TBD] Final Wave 3/4 system, second-seed checks, and independent blind/official results.
+Distinguishing LLM-refined writing from fully human or generated text requires evidence about edits that may leave the original document largely intact. We study full-document lexical and burstiness/positional-drift stylometric stacking together with long-context multilingual neural models supervised by multiscale edit extent on the official AIGCTrustDetect Track 1 data. A train-only 3-fold source-cluster context stack (`lexical-context`) reaches **0.95543** development Macro-F1 on CPU; a 2-epoch `mDeBERTa-v3-base` (`head_tail 512`) reaches **0.96206**; and a 2-epoch `BGE-M3` model covering **1,536 contiguous tokens** with BF16+LoRA reaches **0.96975** with **0/5,757** format-normalization flips. Source-cluster out-of-fold calibration combining `BGE-M3`, `mDeBERTa-v3-base`, `lexical-context`, and `XLM-R` raises development Macro-F1 to **0.97235** without class bias (**+0.00259**, 95% CI **[+0.00033, +0.00487]** over `BGE-M3`; **+0.07448** over the character TF-IDF baseline) and reaches **0.97252** after format normalization (5/5,757 flips). A pure-SDPA causal `Qwen3-4B-Base` (`contiguous 1,536`) model is training to add a fourth distinct architecture family. Russian and Spanish are effectively unrepresented in the audited development data. [TBD] Final 4-family ensemble, second-seed checks, `ru/es` stress panel, and independent blind/official results.
 
 ## 1. Introduction
 
@@ -43,11 +43,12 @@ The development set has 1,887 source clusters. Training seed is 41. XLM-R uses o
 | Lexical-style (110-feature HGBDT) | 0.94801 | 0.92438 | 0.94723 | 0.93961 |
 | `lexical-context` (train-only 3-fold OOF stack) | 0.95543 | 0.93456 | **0.95546** | 0.95197 |
 | `mdeberta-B` (2ep, 512 head-tail, multiscale) | 0.96206 | 0.94430 | 0.94465 | 0.96188 |
-| `bge-m3-B` (1,536 contig, LoRA r=16, **Ep 1 only**) | 0.95638 | — | — | Ep 2 active |
-| Wave 2 OOF (`lexical-context + mdeberta-B + xlm-A/B`, no bias) | 0.96554 | 0.94990 | 0.94981 | 0.96554 |
-| Wave 2 OOF (`lexical-context + mdeberta-B + xlm-A/B`, bias) | **0.96735** | **0.95186** | 0.95474 | **0.96616** |
+| `bge-m3-B` (2ep, 1,536 contig, LoRA r=16) | 0.96975 | 0.95580 | **0.96579** | 0.96975 |
+| Wave 2 OOF (4 members, bias) | 0.96735 | 0.95186 | 0.95474 | 0.96616 |
+| Wave 3 OOF (5 members, bias) | 0.97098 | 0.95720 | 0.96496 | 0.97150 |
+| Wave 3 OOF (5 members, **no bias**) | **0.97235** | **0.95952** | 0.96500 | **0.97252** |
 
-On full development, Wave 2 OOF with class bias improves over `mdeberta-B` by **+0.00529** (95% CI **[+0.00235, +0.00825]**) and over `linear` by **+0.06949** (95% CI **[+0.06185, +0.07690]**); without class bias the gain over `mdeberta-B` is **+0.00348** (95% CI **[+0.00156, +0.00574]**). On the 5,700-text near-duplicate-filtered development slice, earlier linear, lexical, and lexical-style scores are **0.89738**, **0.94293**, and **0.94749** (+0.05011 over linear, 95% CI **[+0.04262, +0.05764]**), and `lexical-context` reaches **0.95498**.
+On full development, Wave 3 OOF without bias improves over `bge-m3-B` by **+0.00259** (95% CI **[+0.00033, +0.00487]**), over Wave 2 no-bias by **+0.00681** (95% CI **[+0.00296, +0.01063]**), and over `linear` by **+0.07448** (95% CI **[+0.06701, +0.08204]**). On the 5,700-text near-duplicate-filtered development slice, earlier linear, lexical, and lexical-style scores are **0.89738**, **0.94293**, and **0.94749** (+0.05011 over linear, 95% CI **[+0.04262, +0.05764]**), and `lexical-context` reaches **0.95498**.
 
 | Remaining comparison | Result field |
 | --- | --- |
