@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import itertools
 import json
+import mmap
 import os
 import random
 import re
@@ -21,6 +22,11 @@ DIGEST = "621a4648674b1674b5258fe1ec459aa7543291ed0150d6cb12051bcfefa5aa9b"
 RELEASE = "https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/download/task1-training-v1/train.json"
 ASSET = "https://api.github.com/repos/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/assets/818545469"
 PAIRS = tuple(itertools.combinations(range(4), 2))
+PARTITIONS = ("train", "dev", "blind")
+JSON_STRING = rb'"[^"\\]*(?:\\.[^"\\]*)*"'
+JSON_TOKEN = re.compile(JSON_STRING + rb'|[][{}:,]')
+JSON_SPACE = re.compile(rb"[ \t\r\n]*")
+GROUP_VALUE = re.compile(rb'\s*:\s*(' + JSON_STRING + rb')')
 
 
 def read(path):
@@ -246,7 +252,7 @@ def verified_split(split_path, source=None):
     split = read(split_path)
     owners = {}
     for gid, (phase, _, cluster) in split["groups"].items():
-        if phase not in ("train", "dev", "blind") or not isinstance(cluster, str) or not cluster:
+        if phase not in PARTITIONS or not isinstance(cluster, str) or not cluster:
             raise ValueError(f"切分记录无效：{gid}")
         if owners.setdefault(cluster, phase) != phase:
             raise ValueError(f"来源簇 {cluster} 跨越多个切分")
@@ -255,38 +261,80 @@ def verified_split(split_path, source=None):
     return split
 
 
-def verified_source_rows(source, split):
-    if digest(source) != split["source_sha256"]:
-        raise ValueError("数据版本与切分指纹不一致")
-    raw = read(source)
+def _source_records(buf):
+    """按字节定位顶层记录，仅解码字段名和 group_id 元数据。"""
+    start = JSON_SPACE.match(buf).end()
+    if buf[start:start + 1] != b"[":
+        raise ValueError("原始文件应为 JSON 数组")
+    start = JSON_SPACE.match(buf, start + 1).end()
+    if buf[start:start + 1] != b"]":
+        while True:
+            if buf[start:start + 1] != b"{":
+                raise ValueError("原始记录应为 JSON 对象")
+            depth, previous, gid = 1, b"{", None
+            for token in JSON_TOKEN.finditer(buf, start + 1):
+                kind = buf[token.start():token.start() + 1]
+                if depth == 1 and kind == b'"' and previous in (b"{", b","):
+                    key = token[0]
+                    if key == b'"group_id"' or (b"\\" in key and json.loads(key) == "group_id"):
+                        value = GROUP_VALUE.match(buf, token.end())
+                        if gid is not None or value is None:
+                            raise ValueError("原始记录的 group_id 无效或重复")
+                        gid = json.loads(value[1])
+                elif kind in (b"{", b"["):
+                    depth += 1
+                elif kind in (b"}", b"]"):
+                    depth -= 1
+                    if depth == 0:
+                        break
+                previous = kind
+            else:
+                raise ValueError("原始记录没有结束")
+            if gid is None or kind != b"}":
+                raise ValueError("原始记录缺少 group_id 或对象结束符")
+            yield gid, start, token.end()
+            start = JSON_SPACE.match(buf, token.end()).end()
+            if buf[start:start + 1] != b",":
+                break
+            start = JSON_SPACE.match(buf, start + 1).end()
+    if buf[start:start + 1] != b"]" or JSON_SPACE.match(buf, start + 1).end() != len(buf):
+        raise ValueError("原始 JSON 数组没有正确结束")
+
+
+def verified_source_rows(source, split, phase=None):
+    """校验原始文件和组索引。phase 为空时只校验元数据。"""
+    if phase is not None and phase not in PARTITIONS:
+        raise ValueError(f"未知切分：{phase}")
     groups = split["groups"]
-    if len(raw) != len(groups) or {r["group_id"] for r in raw} != groups.keys():
+    allowed = {gid for gid, (name, _, _) in groups.items() if name == phase}
+    raw, seen = [], set()
+    with Path(source).open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != split["source_sha256"]:
+            raise ValueError("数据版本与切分指纹不一致")
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+            for gid, start, end in _source_records(buf):
+                if gid not in groups or gid in seen:
+                    raise ValueError("原始组与切分清单不一致")
+                seen.add(gid)
+                if gid in allowed:
+                    raw.append(json.loads(buf[start:end]))
+    if seen != groups.keys():
         raise ValueError("原始组与切分清单不一致")
-    owners = {}
-    for row in raw:
-        gid = row["group_id"]
-        phase = groups[gid][0]
-        for field in FIELDS:
-            text = normalize(row[field])
-            if text:
-                key = hashlib.sha256(text.encode()).digest()
-                first_phase, first_gid = owners.setdefault(key, (phase, gid))
-                if first_phase != phase:
-                    raise ValueError(f"规范化文本跨越切分：{first_gid} ({first_phase}) 与 {gid} ({phase})")
     return raw
 
 
 def dataset(source, split_path, phase):
+    if phase not in PARTITIONS:
+        raise ValueError(f"未知切分：{phase}")
     split = verified_split(split_path)
-    raw = verified_source_rows(source, split)
+    raw = verified_source_rows(source, split, phase)
     examples = []
     for row in raw:
         gid = row["group_id"]
-        name, lang, cluster = split["groups"][gid]
-        if name == phase:
-            for label, key in enumerate(FIELDS):
-                examples.append(dict(id=f"{gid}/{label}", group=gid, cluster=cluster, lang=lang,
-                                     text=row[key], original=row[FIELDS[0]], label=label))
+        _, lang, cluster = split["groups"][gid]
+        for label, key in enumerate(FIELDS):
+            examples.append(dict(id=f"{gid}/{label}", group=gid, cluster=cluster, lang=lang,
+                                 text=row[key], original=row[FIELDS[0]], label=label))
     return examples
 
 

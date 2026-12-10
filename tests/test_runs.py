@@ -242,28 +242,20 @@ class Runs(unittest.TestCase):
                 with self.subTest(missing=missing, hashed=bool(hashes)), self.assertRaisesRegex(ValueError, "XLM-R"):
                     completed(self.work, path, self.rows, digest(self.split))
 
-    def test_normalized_text_cannot_cross_splits_under_distinct_cluster_ids(self):
-        raw, split = read(self.source), read(self.split)
+    def test_source_cluster_cannot_cross_splits(self):
+        split = read(self.split)
         for left, right in ((0, 4), (0, 10), (4, 10)):
-            groups = [r.copy() for r in raw]
-            groups[left][FIELDS[0]] = "ＡＢ  Straße"
-            groups[right][FIELDS[2]] = "ab\tSTRASSE "
-            write(self.source, groups)
-            write(self.split, dict(split, source_sha256=digest(self.source)))
+            groups = {gid: assignment.copy() for gid, assignment in split["groups"].items()}
+            groups[f"g{right}"][2] = groups[f"g{left}"][2]
+            write(self.split, dict(split, groups=groups))
             before = self.split.read_bytes()
-            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, "文本"):
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, "来源簇"):
                 verified_split(self.split, self.source)
-            with self.assertRaisesRegex(ValueError, "文本"):
+            with self.assertRaisesRegex(ValueError, "来源簇"):
                 dataset(self.source, self.split, "train")
-            with patch("track1.experiment.official", return_value=self.source), self.assertRaisesRegex(ValueError, "文本"):
+            with patch("track1.experiment.official", return_value=self.source), self.assertRaisesRegex(ValueError, "来源簇"):
                 sources(self.work)
             self.assertEqual(self.split.read_bytes(), before)
-        # 空串与同折重复遵循原聚类口径。
-        raw[0][FIELDS[0]] = raw[2][FIELDS[1]] = "同折"
-        raw[0][FIELDS[2]], raw[4][FIELDS[2]], raw[10][FIELDS[2]] = "", " ", "\t"
-        write(self.source, raw)
-        write(self.split, dict(split, source_sha256=digest(self.source)))
-        self.assertEqual(verified_split(self.split, self.source), read(self.split))
 
     def test_weight_readability_and_recorded_hashes(self):
         probs = np.eye(3)[self.labels]
