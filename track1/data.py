@@ -19,6 +19,7 @@ import numpy as np
 from research.track1_triplet_pilot import FIELDS, RANGES, language_bucket
 
 DIGEST = "621a4648674b1674b5258fe1ec459aa7543291ed0150d6cb12051bcfefa5aa9b"
+V1_SPLIT_SHA256 = "7c777eb6938483b8cd94d320384ced00057c0503591ef7b9ae63c044f3616934"
 RELEASE = "https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/download/task1-training-v1/train.json"
 ASSET = "https://api.github.com/repos/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/assets/818545469"
 PAIRS = tuple(itertools.combinations(range(4), 2))
@@ -336,6 +337,70 @@ def dataset(source, split_path, phase):
             examples.append(dict(id=f"{gid}/{label}", group=gid, cluster=cluster, lang=lang,
                                  text=row[key], original=row[FIELDS[0]], label=label))
     return examples
+
+
+def load_augmentation(paths, train, dev, *, source_sha256=None):
+    """按已校验的官方父文和来源簇接入 A1/A2。文件顺序不影响采样。"""
+    parents = {r["id"]: r for r in train}
+    dev_groups = {r["group"] for r in dev}
+    dev_clusters = {r["cluster"] for r in dev}
+    dev_texts = {r["text"] for r in dev}
+    normalized_dev_texts = {normalize(text) for text in dev_texts}
+    files, seen, engines = {}, set(), Counter()
+    for path in paths:
+        blob = Path(path).read_bytes()
+        sha = hashlib.sha256(blob).hexdigest()
+        if sha in (DIGEST, source_sha256):
+            raise ValueError(f"{path} 与含盲折的官方原始文件 SHA-256 相同")
+        records = json.loads(blob)
+        if sha in files or not isinstance(records, list) or not records:
+            raise ValueError(f"{path} 增强文件重复或不是非空 JSON 数组")
+        rows = []
+        for i, record in enumerate(records):
+            where = f"{path} 第 {i + 1} 条"
+            if not isinstance(record, dict) or not all(isinstance(record.get(k), str) and record[k].strip()
+                    for k in ("id", "parent_group_id", "source_cluster_id", "text", "lang", "engine")):
+                raise ValueError(f"{where} 缺少有效的增强文本或来源字段")
+            gid, cluster = record["parent_group_id"], record["source_cluster_id"]
+            parent = parents.get(record["id"])
+            if gid in dev_groups or cluster in dev_clusters:
+                raise ValueError(f"{where} 与 dev 重叠：{gid} / {cluster}")
+            if record["text"] in dev_texts or normalize(record["text"]) in normalized_dev_texts:
+                raise ValueError(f"{where} 正文与官方 dev 文本重叠")
+            if parent is None or (gid, cluster) != (parent["group"], parent["cluster"]):
+                raise ValueError(f"{where} 无法匹配官方 train 父文与来源簇：{record['id']} / {gid} / {cluster}")
+            label, lang = record.get("label"), record["lang"]
+            if type(label) is not int:
+                raise ValueError(f"{where} label 应为整数")
+            if "edit_band" in record:
+                kind = "a1"
+                if (label != 2 or parent["label"] != 0 or parent["lang"] != lang
+                        or record.get("source_lang", lang) != lang or record.get("target_lang", lang) != lang
+                        or record["edit_band"] not in ("ultra_light", "light")):
+                    raise ValueError(f"{where} A1 必须由同语种 HWT 父文生成 HLT")
+            else:
+                kind = "a2"
+                if (lang not in ("ru", "es") or record.get("target_lang", lang) != lang
+                        or record.get("source_lang") != parent["lang"] or lang == parent["lang"]
+                        or label != parent["label"]):
+                    raise ValueError(f"{where} A2 语种或标签与翻译父文不匹配")
+            if "source_sha256" in record and record["source_sha256"] != hashlib.sha256(parent["text"].encode()).hexdigest():
+                raise ValueError(f"{where} 父文 source_sha256 不匹配")
+            key = (kind, record["id"], lang, record["engine"])
+            if key in seen:
+                raise ValueError(f"{where} 增强记录重复：{key}")
+            seen.add(key)
+            engines[record["engine"]] += 1
+            rows.append(dict(parent, text=record["text"], label=label, lang=lang, aug_kind=kind))
+        files[sha] = (str(path), rows)
+    rows = [row for sha in sorted(files) for row in files[sha][1]]
+    summary = dict(files=[dict(sha256=sha, path=files[sha][0], rows=len(files[sha][1])) for sha in sorted(files)],
+                   rows=len(rows), by_kind=dict(Counter(r["aug_kind"] for r in rows)),
+                   by_language=dict(Counter(r["lang"] for r in rows)),
+                   by_label=dict(Counter(r["label"] for r in rows)), by_engine=dict(engines),
+                   parent_groups=len({r["group"] for r in rows}), source_clusters=len({r["cluster"] for r in rows}),
+                   partition="train", dev_group_overlap=0, dev_cluster_overlap=0, exact_dev_text_overlaps=0)
+    return rows, summary
 
 
 def f1_metrics(y, pred):

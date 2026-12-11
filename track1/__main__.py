@@ -9,9 +9,10 @@ import torch
 
 from track1 import lexical
 from track1.data import read, test_rows, write
-from track1.experiment import blind, sources, train_suite
+from track1.experiment import augmentation_options, blind, sources, train_suite
 from track1.ensemble import build_ensemble
 from track1.freeze import freeze, frozen, predict_target
+from track1.network import QWEN_B_FAMILIES
 
 CANDIDATES = ["linear", "xlm-A", "xlm-B", "qwen-A", "qwen-B", "qwen-C", "qwen-D"]
 
@@ -32,8 +33,9 @@ def main():
             cmd.add_argument("--work", type=Path, default=Path("work"))
         if name == "run":
             cmd.add_argument("--models", nargs="+", choices=[*CANDIDATES, "xlm-large-A", "xlm-large-B", "bge-m3-A",
-                             "bge-m3-B", "mdeberta-A", "mdeberta-B", "qwen3-A", "qwen3-B", *lexical.CANDIDATES],
-                             default=CANDIDATES)
+                             "bge-m3-B", "mdeberta-A", "mdeberta-B", "qwen3-A", "qwen3-B", *lexical.CANDIDATES,
+                             *(f"{family}-B" for family in QWEN_B_FAMILIES)],
+                             help="Qwen3.5 和 Qwen4 的带参数量候选固定使用 1536 连续 token、多尺度改写目标、秩 16 和 1 轮训练")
             cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
             for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):
                 cmd.add_argument("--" + key, type=positive, default=default)
@@ -44,8 +46,15 @@ def main():
             cmd.add_argument("--lora-rank", type=positive, help="Qwen 默认秩 16，BGE-M3 默认全量微调")
             cmd.add_argument("--lora-targets", choices=["default", "extended"], default="default")
             cmd.add_argument("--grad-checkpointing", action="store_true", help="对神经网络主干启用非重入梯度检查点")
+            cmd.add_argument("--ple-cpu-offload", action="store_true",
+                             help="将 Qwen4 的 PLE n-gram 查找表保留在 CPU 内存；FP8 候选默认启用")
             cmd.add_argument("--edit-target", choices=["ngram3", "multiscale"], default="ngram3",
                              help="改写监督使用字符 1–3 元组等权距离或 1–7 元组按阶数加权距离")
+            cmd.add_argument("--aug-train", type=Path, action="append", help="训练用 A1 或 A2 生成 JSON，可重复指定")
+            cmd.add_argument("--aug-share", type=float, help="每轮增强篇数占比 [0, 1)，省略时每篇增强文本使用一次")
+            cmd.add_argument("--aug-loss-weight", type=float, default=1., help="增强样本的损失权重")
+            cmd.add_argument("--aug-edit-mode", choices=["mask", "computed"], default="mask",
+                             help="屏蔽 A1 改写目标或按同语种人类原稿计算；A2 始终屏蔽")
         if name in ("freeze", "blind"):
             choice = cmd.add_mutually_exclusive_group()
             choice.add_argument("--run-dir", type=Path)
@@ -59,6 +68,13 @@ def main():
             cmd.add_argument("--input", type=Path, required=True)
             cmd.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
+    if args.action == "run":
+        if args.models is None:
+            args.models = [m for m in CANDIDATES if m != "linear"] if args.aug_train else CANDIDATES
+        try:
+            augmentation_options(args)
+        except ValueError as exc:
+            cli.error(str(exc))
     if args.action == "run" and (not 0 <= args.warmup_ratio <= 1 or
                                  (args.lr is not None and (not math.isfinite(args.lr) or args.lr <= 0))):
         cli.error("学习率须为正有限值，预热比例应在 [0, 1] 范围")
@@ -103,7 +119,7 @@ def main():
         if args.action == "run" and device.type != "cuda" and set(args.models) - {"linear", *lexical.CANDIDATES}:
             cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU。本机可运行 smoke 或选择 "
                       + "、".join(("linear", *lexical.CANDIDATES)))
-        source, split = sources(work)
+        source, split = sources(work, require_split=bool(getattr(args, "aug_train", None)))
         if args.action == "prepare":
             print(json.dumps({k: v for k, v in read(split).items() if k not in ("groups", "near_matches")}, ensure_ascii=False))
         else:

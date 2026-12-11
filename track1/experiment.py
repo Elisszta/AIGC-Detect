@@ -3,22 +3,28 @@ import gc
 import hashlib
 import json
 from collections import Counter, defaultdict
+from pathlib import Path
 
 import torch
 
 from track1 import lexical, linear
-from track1.data import dataset, digest, official, prepare, read, verified_split, write
+from track1.data import DIGEST, V1_SPLIT_SHA256, dataset, digest, load_augmentation, official, prepare, read, verified_split, write
 from track1.evaluation import bootstrap, difference, evaluate, format_metrics, format_probabilities, paired, slice_masks, thresholds
 from track1.runs import catalog, completed, order_evidence, references
 from track1.freeze import freeze, frozen, predict_target
-from track1.network import DECODERS, MODELS, encode, tokenizer
-from track1.train import fit_neural, predict_rows, report, save_dev_metrics, save_format_report
+from track1.network import (DECODERS, MODELS, QWEN4_FAMILIES, QWEN4_FP8, QWEN_B_FAMILIES,
+                            encode, tokenizer, validate_aug_loss_weight)
+from track1.train import augmentation_draws, fit_neural, predict_rows, report, save_dev_metrics, save_format_report
 
 
-def sources(work):
+def sources(work, *, require_split=False):
     raw = official(work / "raw/train.json")
     split = work / "split.json"
-    if not split.exists() or read(split)["source_sha256"] != digest(raw):
+    if require_split:
+        if not split.is_file():
+            raise ValueError("增强训练需要已准备的官方 split.json")
+        verified_split(split, raw)
+    elif not split.exists() or read(split)["source_sha256"] != digest(raw):
         prepare(raw, split)
     else:
         verified_split(split, raw)
@@ -36,6 +42,8 @@ def run_config(name, seed, study, args, models):
     if name in ("lexical-style", "lexical-context"):
         cfg["variant"] = variant
     elif family not in ("linear", "lexical"):
+        if "augmentation" in study:
+            cfg["augmentation"] = study["augmentation"]
         cfg.update(variant=variant, model=str(models[family][0]), revision=models[family][1],
                    tokens=args.tokens, batch=args.batch, accum=args.accum, epochs=args.epochs,
                    save_steps=args.save_steps, quantized=study["quantized"] and family in DECODERS,
@@ -48,6 +56,13 @@ def run_config(name, seed, study, args, models):
             if key == "lora_rank" and family != "bge-m3" and (family not in DECODERS or value == 16):
                 continue
             cfg[key] = value
+        if family in QWEN_B_FAMILIES:
+            cfg.update(tokens=1536, layout="contiguous", epochs=1, edit_target="multiscale",
+                       lora_rank=16, use_kernels=False)
+        if family == QWEN4_FP8:
+            cfg.update(quantized=True, quantization="fp8", ple_cpu_offload=True, grad_checkpointing=True)
+        elif family in QWEN4_FAMILIES and getattr(args, "ple_cpu_offload", False):
+            cfg["ple_cpu_offload"] = True
     return cfg
 
 
@@ -78,16 +93,46 @@ def select(work, study, active, runs, rows, slices):
           "paired_by_cluster": comparisons, "admit_order": bool(admit), "global_runs": all_scores})
 
 
+def augmentation_options(args):
+    paths = getattr(args, "aug_train", None)
+    share = getattr(args, "aug_share", None)
+    weight = getattr(args, "aug_loss_weight", 1.)
+    mode = getattr(args, "aug_edit_mode", "mask")
+    if not paths and (share is not None or weight != 1. or mode != "mask"):
+        raise ValueError("增强训练参数需要 --aug-train")
+    if paths and (set(args.models) & {"linear", *lexical.CANDIDATES}):
+        raise ValueError("--aug-train 仅支持神经网络候选，请检查 --models")
+    validate_aug_loss_weight(weight)
+    if (share is not None and not 0 <= share < 1) or mode not in ("mask", "computed"):
+        raise ValueError("aug_share 须在 [0, 1)，aug_edit_mode 须为 mask 或 computed")
+    return dict(aug_share=share, aug_loss_weight=weight, aug_edit_mode=mode)
+
+
 def train_suite(work, source, split, args, device, models=MODELS, quantized=True):
-    train, dev_rows = (dataset(source, split, name) for name in ("train", "dev"))
-    slices = slice_masks(dev_rows, thresholds(train))
+    paths = getattr(args, "aug_train", None)
+    options = augmentation_options(args)
     split_hash = digest(split)
+    if paths:
+        source_sha = read(split)["source_sha256"]
+        if source_sha == DIGEST and split_hash != V1_SPLIT_SHA256:
+            raise ValueError("增强训练切分与官方 v1 split.json 指纹不一致")
+        if any(Path(path).samefile(source) for path in paths):
+            raise ValueError("--aug-train 不能使用含盲折的官方原始文件")
+    train, dev_rows = (dataset(source, split, name) for name in ("train", "dev"))
+    if paths:
+        extra, manifest = load_augmentation(paths, train, dev_rows, source_sha256=source_sha)
+    slices = slice_masks(dev_rows, thresholds(train))
     study = dict(split=split_hash, tokens=args.tokens, batch=args.batch, accum=args.accum, epochs=args.epochs,
                  save_steps=args.save_steps, models={k: [str(path), rev] for k, (path, rev) in models.items()},
                  quantized=quantized, version=1)
     study.update({k: getattr(args, k) for k, default in SWEEP_DEFAULTS.items() if getattr(args, k, default) != default})
     if getattr(args, "lr", None) is not None:
         study["lr"] = args.lr
+    if paths:
+        study["augmentation"] = dict(file_sha256=[f["sha256"] for f in manifest["files"]], **options)
+        manifest.update(study["augmentation"], source_sha256=source_sha, split_sha256=split_hash, native_rows=len(train),
+                        aug_draws_per_epoch=augmentation_draws(len(train), len(extra), options["aug_share"]))
+        train.extend(extra)
     runs = catalog(work, dev_rows, split_hash)
 
     def matches(run):
@@ -97,7 +142,7 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
 
     active = [r for r in runs.values() if matches(r)]
     select(work, study, active, runs, dev_rows, slices)
-    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen", "bge-m3", "mdeberta", "qwen3"):
+    for family in ("linear", "lexical", "xlm", "xlm-large", "qwen", "bge-m3", "mdeberta", "qwen3", *QWEN_B_FAMILIES):
         variants = [name for name in args.models if (name.rpartition("-")[0] or name) == family]
         if not variants:
             continue
@@ -109,11 +154,17 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
                 key = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:12]
                 folder = work / "runs" / f"{name}-{seed}-{key}"
                 run_id = str(folder.relative_to(work))
+                if paths and run_id in runs and runs[run_id].cfg == cfg:
+                    path = folder / "augmentation_manifest.json"
+                    if not path.is_file() or read(path).get("exact_dev_text_overlaps") != 0:
+                        write(path, manifest)
                 if run_id not in runs:
                     folder.mkdir(parents=True, exist_ok=True)
                     if (folder / "config.json").exists() and read(folder / "config.json") != cfg:
                         raise ValueError(f"{folder} 已有不同的训练配置")
                     write(folder / "config.json", cfg)
+                    if paths:
+                        write(folder / "augmentation_manifest.json", manifest)
                     # 重训前撤销旧的完成标记，避免中断后把新的一轮权重配上旧预测。
                     (folder / "metrics.json").unlink(missing_ok=True)
                     print(f"开始 {folder.name}", flush=True)
@@ -158,7 +209,6 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
 
 def predict_one(text, lang=None, *, work=None):
     """对一篇成文返回官方整数标签；lang 为官方可选字段。"""
-    from pathlib import Path
     work = Path(work or "work")
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     target, _ = frozen(work, device=device)

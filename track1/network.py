@@ -1,26 +1,78 @@
 """单篇文本布局、训练期原稿监督及检测模型。"""
+import inspect
 from collections import defaultdict
+from itertools import chain
 
 import numpy as np
 import sentencepiece as spm
 import torch
 from torch import nn
 from torch.nn import functional as F
-from transformers import AutoConfig, AutoModel, AutoTokenizer, BatchEncoding, BitsAndBytesConfig, Qwen3_5ForCausalLM
+from transformers import (AutoConfig, AutoModel, AutoTokenizer, BatchEncoding, BitsAndBytesConfig,
+                          PreTrainedTokenizerFast, Qwen3_5ForCausalLM)
 from transformers.utils import cached_file
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
 from track1.data import PAIRS, extent, normalize
 
+QWEN35_4B = ("Qwen/Qwen3.5-4B-Base", "1001bb4d826a52d1f399e183466143f4da7b741b")
+QWEN4_FP8 = "qwen4-35b-fp8"
+QWEN4_FAMILIES = ("qwen4-35b", QWEN4_FP8)
 MODELS = {
-    "qwen": ("Qwen/Qwen3.5-4B-Base", "1001bb4d826a52d1f399e183466143f4da7b741b"),
+    "qwen": QWEN35_4B,
     "qwen3": ("Qwen/Qwen3-4B-Base", "906bfd4b4dc7f14ee4320094d8b41684abff8539"),
+    "qwen3.5-4b": QWEN35_4B,
+    "qwen3.5-9b": ("Qwen/Qwen3.5-9B-Base", "68c46c4b3498877f3ef123c856ecfde50c39f404"),
+    "qwen4-35b": ("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8"),
+    QWEN4_FP8: ("Qwen/Qwen4-35B-A3B-FP8", "96ea0a8503cae69ab63ba4710bce595e50d2998e"),
     "xlm-large": ("FacebookAI/xlm-roberta-large", "c23d21b0620b635a76227c604d44e43a9f0ee389"),
     "xlm": ("FacebookAI/xlm-roberta-base", "e73636d4f797dec63c3081bb6ed5c7b0bb3f2089"),
     "bge-m3": ("BAAI/bge-m3", "5617a9f61b028005a4858fdac845db406aefb181"),
     "mdeberta": ("microsoft/mdeberta-v3-base", "a0484667b22365f84929a935b5e50a51f71f159d"),
 }
-DECODERS = ("qwen", "qwen3")
+QWEN_B_FAMILIES = ("qwen3.5-4b", "qwen3.5-9b", *QWEN4_FAMILIES)
+DECODERS = ("qwen", "qwen3", *QWEN_B_FAMILIES)
+
+
+def qwen4_text_model():
+    try:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel
+    except ImportError as exc:
+        raise ImportError("Qwen4 候选需要 transformers >= 5.27，并能导入 Qwen4MoeTextModel") from exc
+    return Qwen4MoeTextModel
+
+
+def qwen4_device_map(loader, config, device):
+    """5.27 将未指定的张量留在 CPU；单设备映射可避免 Accelerate 在前向时搬运整表。"""
+    tables = tuple(f"layers.{i - 1}.ple.ple_embedding.ngram_embedding." for i in config.ple_layer_ids)
+    if not tables:
+        return {"": device}
+    with torch.device("meta"):
+        skeleton = loader(config)
+    placements = {}
+    for name, _ in chain(skeleton.named_parameters(), skeleton.named_buffers()):
+        if name.startswith(tables):
+            continue
+        # 取不会覆盖任何查找表的最短前缀。PLE 的散列缓冲区、投影和卷积仍放在计算设备上。
+        prefix = name
+        while parent := prefix.rpartition(".")[0]:
+            if any(table.startswith(parent) for table in tables):
+                break
+            prefix = parent
+        placements[prefix] = device
+    return placements
+
+
+def qwen4_fp8_config(checkpoint, device):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
+        raise RuntimeError("Qwen4 原生 FP8 需要计算能力至少为 8.9 的 CUDA GPU")
+    quant = getattr(checkpoint, "quantization_config", None) or {}
+    if quant.get("quant_method") != "fp8" or quant.get("dequantize"):
+        raise ValueError("Qwen4 FP8 候选需要原生 FP8 检查点")
+    # 5.27 的权重转换器处理文本前缀，但量化器在构建模块时还需要相对于文本主干的排除名单。
+    prefix = "model.language_model."
+    return dict(quant, modules_to_not_convert=[name.removeprefix(prefix) for name in quant["modules_to_not_convert"]
+                                               if name.startswith(prefix)])
 
 
 class MDebertaTokenizer:
@@ -63,11 +115,17 @@ class MDebertaTokenizer:
 
 
 def tokenizer(cfg, *, local_files_only=False):
+    if cfg["family"] in QWEN4_FAMILIES:
+        qwen4_text_model()
     source = dict(revision=cfg["revision"], local_files_only=local_files_only)
     config = AutoConfig.from_pretrained(cfg["model"], **source).get_text_config()
     if cfg["family"] == "mdeberta" and (spm_path := cached_file(cfg["model"], "spm.model",
                                                                 _raise_exceptions_for_missing_entries=False, **source)):
         tok = MDebertaTokenizer(spm_path, config.max_position_embeddings)
+    elif cfg["family"] in QWEN4_FAMILIES:
+        # 官方快速分词器提供单篇改写监督所需的字符偏移。
+        tok = PreTrainedTokenizerFast.from_pretrained(cfg["model"], subfolder="tokenizer-compat",
+                                                      split_special_tokens=True, **source)
     else:
         tok = AutoTokenizer.from_pretrained(cfg["model"], use_fast=True, **source)
     limit = config.max_position_embeddings
@@ -145,23 +203,35 @@ def encode(tok, rows, cfg, supervised=True):
         item = {"tokens": ts}
         if supervised:
             y = r["label"]
+            kind = r.get("aug_kind")
+            if kind:
+                item["aug_kind"] = kind
+            if kind == "a2":
+                item.update(label=y, lang=r["lang"], extent=-1., order=[-1]*6, coverage=0.)
+                result.append(item)
+                continue
             if r["group"] != prev:
                 prev, h = r["group"], normalize(r["original"])
                 idx = reference_index(h)
-            val = float(y) if y in (0, 1) else extent(h, normalize(r["text"]), cfg.get("edit_target", "ngram3"))
-            if not h or not r["text"].strip() or (y == 2 and h == normalize(r["text"])):
+            if ((kind == "a1" and cfg["augmentation"]["aug_edit_mode"] == "mask")
+                    or not h or not r["text"].strip() or (y == 2 and h == normalize(r["text"]))):
                 val = -1.
+            else:
+                val = float(y) if y in (0, 1) else extent(h, normalize(r["text"]), cfg.get("edit_target", "ngram3"))
             order, coverage = order_targets(h, idx, spans) if y else ([-1]*6, 0.)
             item.update(label=y, lang=r["lang"], extent=val, order=order, coverage=coverage)
         result.append(item)
     return result
 
 
-def shuffled_targets(items, seed):
+def shuffled_targets(items, seed, indices=None):
     rng = np.random.default_rng(seed)
     pooled = defaultdict(list)
-    result = [dict(v, order=v["order"].copy()) for v in items]
-    for i, item in enumerate(items):
+    result = list(items)
+    # 去重后按数据集顺序建池，同一行重复抽取时共享目标，零增强时与原负对照逐项一致。
+    for i in range(len(items)) if indices is None else sorted(set(indices)):
+        item = items[i]
+        result[i] = dict(item, order=item["order"].copy())
         for j, value in enumerate(item["order"]):
             if value >= 0:
                 pooled[(item["label"], item["lang"], min(int(item["coverage"]*10), 9), j)].append(i)
@@ -188,11 +258,19 @@ def bge_lora(core, rank):
 
 
 def qwen_lora(backbone, cfg):
-    targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-    if cfg["family"] == "qwen":
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj"]
+    if cfg["family"] in QWEN4_FAMILIES:
+        # PEFT 对正则做全名匹配，仅命中文本层的注意力和共享专家。
+        targets = (r"layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|linear_attn\.(?:in_proj_qkv|out_proj)"
+                   r"|mlp\.shared_expert\.(?:gate|up|down)_proj)")
+    elif cfg["family"] in QWEN_B_FAMILIES:
         targets.extend(["in_proj_qkv", "out_proj"])
-        if cfg.get("lora_targets") == "extended":
-            targets.extend(["in_proj_a", "in_proj_b", "in_proj_z"])
+    else:
+        targets.extend(["gate_proj", "up_proj", "down_proj"])
+        if cfg["family"] == "qwen":
+            targets.extend(["in_proj_qkv", "out_proj"])
+            if cfg.get("lora_targets") == "extended":
+                targets.extend(["in_proj_a", "in_proj_b", "in_proj_z"])
     rank = cfg.get("lora_rank", 16)
     adapters = LoraConfig(r=rank, lora_alpha=2*rank, lora_dropout=.05, target_modules=targets)
     return get_peft_model(backbone, adapters).get_base_model()
@@ -206,28 +284,61 @@ class Detector(nn.Module):
         kwargs = dict(source, output_loading_info=True)
         checkpoint_kwargs = {"use_reentrant": False}
         if cfg["family"] in DECODERS:
-            config = AutoConfig.from_pretrained(model, **source).get_text_config()
+            qwen4 = cfg["family"] in QWEN4_FAMILIES
+            fp8 = cfg["family"] == QWEN4_FP8
+            if qwen4:
+                loader = qwen4_text_model()
+            elif cfg["family"] == "qwen3":
+                loader = AutoModel
+            else:
+                loader = Qwen3_5ForCausalLM
+            checkpoint = AutoConfig.from_pretrained(model, **source)
+            config = checkpoint.get_text_config()
             config.use_cache = False
-            if cfg["quantized"]:
+            if fp8:
+                config.quantization_config = qwen4_fp8_config(checkpoint, device)
+                kwargs.update(dtype=torch.bfloat16, device_map={"": device})
+            elif cfg["quantized"]:
                 dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
                 if cfg["family"] == "qwen3" and (device.type != "cuda" or dtype != torch.bfloat16):
                     raise RuntimeError("Qwen3 NF4 需要支持 BF16 的 CUDA 设备")
                 kwargs.update(dtype=dtype, device_map={"": device.index or 0},
                               quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                                                      bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype))
+            if cfg.get("ple_cpu_offload"):
+                kwargs["device_map"] = qwen4_device_map(loader, config, device)
             if cfg["family"] == "qwen3":
                 if config.model_type != "qwen3":
                     raise ValueError("Qwen3 需要 qwen3 文本主干")
-                loaded, info = AutoModel.from_pretrained(model, config=config, attn_implementation="sdpa", **kwargs)
+                kwargs["attn_implementation"] = "sdpa"
             else:
-                loaded, info = Qwen3_5ForCausalLM.from_pretrained(model, config=config, **kwargs)
-            if cfg["quantized"]:
+                # 5.5.4 和 5.27 均从 **kwargs 取 use_kernels，也兼容显式声明该参数的加载器。
+                params = inspect.signature(loader.from_pretrained).parameters
+                if "use_kernels" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["use_kernels"] = False
+            loaded, info = loader.from_pretrained(model, config=config, **kwargs)
+            if qwen4:
+                # 5.27 原生转换 model.language_model.*、专家和 PLE 分片。其余仅允许多模态和预测头。
+                unexpected = [k for k in info.get("unexpected_keys", ())
+                              if not k.startswith(("model.visual.", "mtp.")) and k != "lm_head.weight"]
+                if info["missing_keys"] or unexpected or info.get("mismatched_keys") or info.get("error_msgs"):
+                    raise RuntimeError(f"Qwen4 文本权重未完整加载：{info['missing_keys']} {unexpected} "
+                                       f"{info.get('mismatched_keys')} {info.get('error_msgs')}")
+            if fp8:
+                if getattr(loaded, "quantization_method", None) != "fp8":
+                    raise RuntimeError("Qwen4 底座未按原生 FP8 加载")
+            elif cfg["quantized"]:
                 if not getattr(loaded, "is_loaded_in_4bit", False):
                     raise RuntimeError("Qwen 底座未按 NF4 加载")
-                loaded = prepare_model_for_kbit_training(loaded, gradient_checkpointing_kwargs=checkpoint_kwargs)
+                if cfg.get("ple_cpu_offload"):
+                    # PEFT 默认会把整张 BF16 PLE 表和打包的路由专家扩到 FP32。
+                    loaded.requires_grad_(False)
+                    loaded.gradient_checkpointing_enable(gradient_checkpointing_kwargs=checkpoint_kwargs)
+                else:
+                    loaded = prepare_model_for_kbit_training(loaded, gradient_checkpointing_kwargs=checkpoint_kwargs)
             # NF4 加载标记在外层模型上，先用它选择 PEFT 量化层与梯度检查点，再取已注入的文本主干。
             core = qwen_lora(loaded, cfg)
-            if cfg["family"] == "qwen":
+            if loader is Qwen3_5ForCausalLM:
                 core = core.model
             del loaded
         else:
@@ -251,7 +362,7 @@ class Detector(nn.Module):
         missing = [k for k in info["missing_keys"] if "pooler" not in k and "lm_head" not in k]
         if missing or info.get("mismatched_keys"):
             raise RuntimeError(f"底座权重未完整加载：{missing[:4]} {info.get('mismatched_keys')}")
-        self.core = core if cfg["quantized"] else core.to(device)
+        self.core = core if "device_map" in kwargs else core.to(device)
         hidden = core.config.hidden_size
         self.project = nn.Linear(hidden, 128).to(device)
         self.classifier = nn.Linear(4*128, 3).to(device)
@@ -281,19 +392,34 @@ class Detector(nn.Module):
         return self.classifier(flat), self.edit(flat).flatten(), self.pair(pairs).squeeze(-1)
 
 
-def training_loss(outputs, items, variant):
+def validate_aug_loss_weight(weight):
+    if not 0 < weight <= 100. or np.float32(weight) == 0.:
+        raise ValueError("aug_loss_weight 须在 (0, 100] 内，且转换为 float32 后仍为正数")
+
+
+def training_loss(outputs, items, variant, aug_loss_weight=1.):
+    if aug_loss_weight != 1.:
+        validate_aug_loss_weight(aug_loss_weight)
     logits, edit, order = outputs
     device = logits.device
     y = torch.tensor([v["label"] for v in items], device=device)
-    loss = F.cross_entropy(logits.float(), y)
+    weights = None
+    if aug_loss_weight != 1. and any("aug_kind" in v for v in items):
+        weights = logits.new_tensor([aug_loss_weight if "aug_kind" in v else 1. for v in items], dtype=torch.float32)
+    reduction = "mean" if weights is None else "none"
+    loss = F.cross_entropy(logits.float(), y, reduction=reduction)
+    if weights is not None:
+        loss = (loss * weights).mean()
     if variant in ("B", "C", "D"):
         target = torch.tensor([v["extent"] for v in items], device=device, dtype=torch.float32)
         valid = target >= 0
         if valid.any():
-            loss = loss + .5 * F.smooth_l1_loss(edit[valid].float().sigmoid(), target[valid])
+            aux = F.smooth_l1_loss(edit[valid].float().sigmoid(), target[valid], reduction=reduction)
+            loss = loss + .5 * (aux if weights is None else (aux * weights[valid]).mean())
     if variant in ("C", "D"):
         target = torch.tensor([v["order"] for v in items], device=device, dtype=torch.float32)
         valid = target >= 0
         if valid.any():
-            loss = loss + .2 * F.binary_cross_entropy_with_logits(order[valid].float(), target[valid])
+            aux = F.binary_cross_entropy_with_logits(order[valid].float(), target[valid], reduction=reduction)
+            loss = loss + .2 * (aux if weights is None else (aux * weights[:, None].expand_as(target)[valid]).mean())
     return loss

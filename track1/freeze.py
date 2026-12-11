@@ -10,6 +10,7 @@ import torch
 from track1 import lexical
 from track1.data import digest, read, verified_split, write
 from track1.ensemble import predict_ensemble, validate_mix
+from track1.network import QWEN4_FAMILIES
 from track1.runs import catalog, completed, order_evidence, references, reject_control, require_submission_model, run_path, weight_file
 from track1.train import inference_batch, predict_rows
 
@@ -52,9 +53,18 @@ def member(work, folder, split_hash, single):
             settings["use_fast"] = True
         if cfg["family"] == "qwen3":
             settings.update(attn_implementation="sdpa", use_cache=False)
+        if cfg["family"] in QWEN4_FAMILIES:
+            settings.update(tokenizer_subfolder="tokenizer-compat", split_special_tokens=True)
+            if cfg.get("ple_cpu_offload"):
+                settings["ple_cpu_offload"] = True
+            if "quantization" in cfg:
+                settings["quantization"] = cfg["quantization"]
         base = Path(cfg["model"])
         if base.is_dir():
-            result["local_base_sha256"] = {p.name: digest(p) for p in sorted(base.iterdir())
+            files = list(base.iterdir())
+            if cfg["family"] in QWEN4_FAMILIES:
+                files.extend((base / "tokenizer-compat").glob("*"))
+            result["local_base_sha256"] = {str(p.relative_to(base)): digest(p) for p in sorted(files)
                                            if p.is_file() and p.suffix in (".json", ".safetensors", ".bin", ".model", ".txt")}
     result["inference"] = dict(settings, input="text", labels=["HWT", "LGT", "HLT"], decision="argmax")
     return result

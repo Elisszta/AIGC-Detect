@@ -16,7 +16,7 @@ from transformers import (AutoConfig, DebertaV2Config, DebertaV2Model, Qwen3Conf
 from track1 import lexical, linear
 from track1.data import digest, read
 from track1.evaluation import bootstrap, difference
-from track1.network import MODELS, bge_lora, qwen_lora
+from track1.network import MODELS, QWEN_B_FAMILIES, bge_lora, qwen_lora
 
 
 def run_path(work, value):
@@ -98,10 +98,10 @@ def verify_weights(path, cfg, recorded_hash=None):
                       "pair.0.weight": (64, 256), "pair.0.bias": (64,), "pair.2.weight": (1, 64), "pair.2.bias": (1,)}
             if any(tuple(state[k].shape) != shape for k, shape in shapes.items()):
                 raise ValueError("检测头参数形状无效")
-            if (cfg["family"] in ("bge-m3", "mdeberta", "qwen3")
+            if (cfg["family"] in ("bge-m3", "mdeberta", "qwen3", *QWEN_B_FAMILIES)
                     and {k for k in state if not k.startswith("core.")} != shapes.keys()):
                 raise ValueError("检测头参数名与模型配置不一致")
-            if cfg["family"] == "qwen":
+            if cfg["family"] in ("qwen", *QWEN_B_FAMILIES):
                 rank = cfg.get("lora_rank", 16)
                 adapters = {k for k in state if k.startswith("core.") and ".lora_A." in k}
                 if not adapters or any(state[k].ndim != 2 or state[k].shape[0] != rank
@@ -150,12 +150,18 @@ def completed(work, folder, rows, split_hash):
     if (cfg["family"] not in {"linear", "lexical", *MODELS}
             or cfg["family"] != (family or cfg["candidate"])
             or (cfg["family"] in ("bge-m3", "mdeberta", "qwen3") and variant not in ("A", "B"))
+            or (cfg["family"] in QWEN_B_FAMILIES and variant != "B")
             or (cfg["family"] == "lexical" and cfg["candidate"] not in lexical.CANDIDATES)
             or type(cfg["seed"]) is not int or (family and cfg.get("variant") != variant)):
         raise ValueError(f"{folder} 的模型配置与候选名不一致")
     scores = read(folder / "metrics.json")
     if not isinstance(scores, dict):
         raise ValueError(f"{folder} 开发指标无效")
+    if variant == "D" and cfg.get("augmentation", {}).get("aug_share") is not None:
+        manifest = read(folder / "augmentation_manifest.json")
+        if (manifest["aug_draws_per_epoch"] < manifest["rows"]
+                and read(folder / "runtime.json").get("order_shuffle_pool") != "drawn_epoch_rows"):
+            raise ValueError(f"{folder} 使用了旧顺序目标池，需要重训")
     if cfg["family"] == "lexical":
         for key in ("weights_sha256", "config_sha256", "dev_sha256", "format_sha256"):
             if not isinstance(scores.get(key), str) or not scores[key].strip():
