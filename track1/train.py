@@ -37,6 +37,15 @@ def amp(device):
     return torch.autocast(device.type, dtype=dtype, enabled=device.type == "cuda")
 
 
+def training_batch(size, accum, micro_batch):
+    if micro_batch is None:
+        return size, accum
+    effective = size * accum
+    if type(micro_batch) is not int or micro_batch <= 0 or effective % micro_batch:
+        raise ValueError(f"--micro-batch 须为正整数且整除有效批大小 {effective}（--batch × --accum）")
+    return micro_batch, effective // micro_batch
+
+
 def inference_batch(cfg, single=False):
     # 固定单篇形状，让新底座在开发、盲评和提交时逐位复现同一篇的概率。
     return 1 if single or cfg["family"] in ("bge-m3", "mdeberta", "qwen3", *QWEN_B_FAMILIES) else cfg["batch"]
@@ -111,8 +120,22 @@ def epoch_indices(native, augmented, draws, seed):
     return indices
 
 
-def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, slices=None, references=None):
-    seed, size, accum = cfg["seed"], cfg["batch"], cfg["accum"]
+def auxiliary_scales(items, size, variant):
+    # 原损失先按旧批内的有效标注数取均值，再按旧批篇数加权。
+    scales = []
+    use_order = variant in ("C", "D")
+    for part in linear.chunks(items, size):
+        edit = sum(item["extent"] >= 0 for item in part)
+        order = sum(value >= 0 for item in part for value in item["order"]) if use_order else 0
+        scales.extend([(len(part) / max(1, edit), len(part) / max(1, order))] * len(part))
+    return scales
+
+
+def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, slices=None, references=None, *,
+               micro_batch=None):
+    seed, variant = cfg["seed"], cfg["variant"]
+    size, accum = training_batch(cfg["batch"], cfg["accum"], micro_batch)
+    rescale_aux = size != cfg["batch"] and variant in ("B", "C", "D")
     aug = cfg.get("augmentation", {})
     weight = aug.get("aug_loss_weight", 1.)
     validate_aug_loss_weight(weight)
@@ -170,11 +193,14 @@ def fit_neural(folder, cfg, items, dev, dev_rows, pad, device, stop_at=None, sli
         epoch_items = shuffled_targets(items, seed, indices) if cfg["variant"] == "D" else items
         while offset < len(indices):
             group = indices[offset:offset + size * accum]
+            group_items = [epoch_items[i] for i in group]
+            scales = auxiliary_scales(group_items, cfg["batch"], variant) if rescale_aux else None
             opt.zero_grad(set_to_none=True)
-            for micro in linear.chunks(group, size):
-                sub = [epoch_items[i] for i in micro]
+            for start_at in range(0, len(group), size):
+                sub = group_items[start_at:start_at + size]
                 with amp(device):
-                    loss = training_loss(model(*batch(sub, pad, device)), sub, cfg["variant"], weight)
+                    loss = training_loss(model(*batch(sub, pad, device)), sub, variant, weight,
+                                         aux_scales=None if scales is None else scales[start_at:start_at + size])
                     loss = loss * (len(sub) / len(group))
                 scaler.scale(loss).backward()
             scaler.unscale_(opt)

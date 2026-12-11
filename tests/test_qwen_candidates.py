@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -10,14 +12,15 @@ from unittest.mock import patch
 
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import PreTrainedTokenizerFast, Qwen3_5ForCausalLM
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3Model, Qwen3_5ForCausalLM
 
 from track1.__main__ import CANDIDATES, main
 from track1.data import digest, read, write
 from track1.experiment import run_config, train_suite
 from track1.freeze import member
-from track1.network import Detector, MODELS, qwen4_device_map, qwen4_fp8_config, tokenizer
+from track1.network import Detector, MODELS, batch, qwen4_device_map, qwen4_fp8_config, tokenizer
 from track1.smoke import examples, tiny_models
+from track1.train import fit_neural, score
 
 
 FAMILIES = ("qwen3.5-4b", "qwen3.5-9b", "qwen4-35b")
@@ -87,11 +90,20 @@ class QwenCandidates(unittest.TestCase):
         self.args.models = [f"{family}-B" for family in models]
         tok = tokenizer(self.config(FAMILIES[0]), local_files_only=True)
         self.assertTrue(tok.encode("word17", add_special_tokens=False))
-        with patch.object(Qwen3_5ForCausalLM, "from_pretrained", wraps=Qwen3_5ForCausalLM.from_pretrained) as load:
+        train_suite(self.work / "default", source, split, self.args, CPU, models, quantized=False)
+        self.args.micro_batch = 2
+        with (patch.object(Qwen3_5ForCausalLM, "from_pretrained", wraps=Qwen3_5ForCausalLM.from_pretrained) as load,
+              patch("track1.experiment.fit_neural", wraps=fit_neural) as fit,
+              patch("track1.train.score", wraps=score) as evaluate):
             train_suite(self.work, source, split, self.args, CPU, models, quantized=False)
         self.assertEqual(load.call_count, 2)
         self.assertTrue(all(call.kwargs["use_kernels"] is False for call in load.call_args_list))
+        self.assertEqual([call.kwargs["micro_batch"] for call in fit.call_args_list], [2, 2])
+        self.assertGreater(evaluate.call_count, 0)
+        self.assertTrue(all(call.args[4] == 1 for call in evaluate.call_args_list))
         runs = read(self.work / "comparison.json")["runs"]
+        self.assertEqual([r["dir"] for r in runs],
+                         [r["dir"] for r in read(self.work / "default/comparison.json")["runs"]])
         self.assertEqual({r["candidate"] for r in runs}, set(self.args.models))
         expected = {"layers.0.linear_attn." + k for k in ("in_proj_qkv", "out_proj")}
         expected.update("layers.1.self_attn." + k for k in ("q_proj", "k_proj", "v_proj", "o_proj"))
@@ -100,6 +112,117 @@ class QwenCandidates(unittest.TestCase):
             adapters = {k.removeprefix("core."): v for k, v in state.items() if k.startswith("core.")}
             self.assertEqual(set(adapters), {f"{key}.lora_{side}.default.weight" for key in expected for side in "AB"})
             self.assertTrue(all(p.shape[0 if ".lora_A." in k else 1] == 16 for k, p in adapters.items()))
+
+    def test_micro_batch_cli_and_run_id(self):
+        study = dict(split="sha", quantized=True)
+        name = "qwen3.5-4b-B"
+        argv = ["track1", "run", "--work", str(self.work), "--models", name]
+        configs = []
+        with (patch("torch.cuda.is_available", return_value=True),
+              patch("track1.__main__.sources", return_value=(0, 1)) as sources,
+              patch("track1.__main__.train_suite") as suite):
+            for size in (None, 1, 2, 4, 8):
+                flags = [] if size is None else ["--micro-batch", str(size)]
+                with patch.object(sys, "argv", argv + flags):
+                    main()
+                args = suite.call_args.args[3]
+                self.assertEqual(args.micro_batch, size)
+                configs.append(run_config(name, 41, study, args, MODELS))
+            sources.reset_mock()
+            for size in (-1, 0, 3, 16):
+                with (self.subTest(size=size), patch.object(sys, "argv", argv + ["--micro-batch", str(size)]),
+                      contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--micro-batch", stderr.getvalue())
+            sources.assert_not_called()
+        ids = [hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:12] for cfg in configs]
+        self.assertEqual(ids, [ids[0]] * len(ids))
+        self.assertEqual(configs, [configs[0]] * len(configs))
+
+    def test_micro_batch_gradient_and_logit_equivalence(self):
+        self.check_micro_batch_gradients(self.config("qwen3.5-4b"))
+
+    def check_micro_batch_gradients(self, cfg):
+        items = [
+            dict(tokens=[list(range(4, 4 + i)) + [2]], label=i % 3, extent=-1. if i % 3 == 0 else .2,
+                 order=[-1] * (i % 6) + [i % 2] * (6 - i % 6))
+            for i in range(11)
+        ]
+        items[1].update(aug_kind="a1", order=[-1] * 6)
+        # 禁用 LoRA dropout，在同一权重下比较重分批后的前向与反传。
+        cfg = dict(cfg, variant="C", augmentation=dict(aug_loss_weight=.25))
+        model = Detector(cfg, CPU, local_files_only=True)
+        for layer in model.modules():
+            if isinstance(layer, torch.nn.Dropout):
+                layer.p = 0.
+
+        def capture(legacy_size, micro_batch):
+            config = dict(cfg, batch=legacy_size, accum=8 // legacy_size)
+            folder = self.work / f"{legacy_size}-{micro_batch}"
+            steps, outputs, sizes = [], [], []
+
+            def forward(_, inputs, result):
+                sizes.append(len(inputs[0]))
+                outputs.append(tuple(t.detach() for t in result))
+
+            def gradients(parameters, *args):
+                steps.append([p.grad.clone() if p.grad is not None else None for p in parameters if p.requires_grad])
+
+            with (model.register_forward_hook(forward), patch("track1.train.Detector", return_value=model),
+                  patch("track1.train.torch.nn.utils.clip_grad_norm_", side_effect=gradients),
+                  patch.object(torch.optim.AdamW, "step")):
+                fit_neural(folder, config, items, [], [], 2, CPU, stop_at=2, micro_batch=micro_batch)
+            state = torch.load(folder / "resume.pt", weights_only=True)
+            self.assertEqual((state["updates"], state["offset"]), (2, 11))
+            size = micro_batch or legacy_size
+            self.assertEqual(sizes, [size] * (8 // size + 3 // size) + ([3 % size] if 3 % size else []))
+            return tuple(torch.cat(values) for values in zip(*outputs, strict=True)), steps
+
+        singles = capture(1, 1)
+        torch.testing.assert_close(capture(1, None), singles, rtol=0, atol=0)
+        for size in (2, 4, 8):
+            with self.subTest(micro_batch=size):
+                torch.testing.assert_close(capture(1, size), singles, rtol=1e-4, atol=2e-6)
+        torch.testing.assert_close(capture(2, 1), capture(2, None), rtol=1e-4, atol=2e-6)
+
+    def check_decoder_padding(self, cfg):
+        # EOS 与 PAD 共用 ID。空正文、长短不一的文本、同一批中样本换位。
+        model = Detector(cfg, CPU, local_files_only=True).eval()
+        layout = cfg.get("layout", "windows")
+        records = [
+            dict(tokens=[[2]] * 4 if layout == "windows" else [[2]]),
+            dict(tokens=[[3, 4, 2], [5, 2], [6, 2], [7, 8, 9, 2]]
+                 if layout == "windows" else [[3, 4, 5, 6, 7, 8, 9, 2]]),
+        ]
+        with torch.inference_mode():
+            expected = tuple(torch.cat(values) for values in zip(*(model(*batch([r], 2, CPU)) for r in records)))
+            for ordered in (records, records[::-1]):
+                ids, mask = batch(ordered, 2, CPU)
+                left = (torch.arange(ids.shape[1]) + mask.sum(-1, keepdim=True)) % ids.shape[1]
+                for inputs in ((ids, mask), (ids.gather(1, left), mask.gather(1, left))):
+                    with self.subTest(family=cfg["family"], layout=layout, reversed=ordered is not records,
+                                      left_padded=inputs[0] is not ids):
+                        outputs = model(*inputs)
+                        if ordered is not records:
+                            outputs = tuple(t.flip(0) for t in outputs)
+                        torch.testing.assert_close(outputs, expected, rtol=1e-4, atol=2e-6)
+
+    def test_qwen3_and_qwen35_batched_decoder_padding(self):
+        qwen3 = Qwen3Model(Qwen3Config(vocab_size=32, hidden_size=24, intermediate_size=40, num_hidden_layers=2,
+                                      num_attention_heads=4, num_key_value_heads=2, head_dim=8, eos_token_id=2))
+        qwen3.save_pretrained(self.work)
+        configs = [dict(self.config("qwen3"), model=str(self.work)), self.config("qwen3.5-4b")]
+        for cfg in configs:
+            for layout in ("windows", "contiguous", "head_tail"):
+                self.check_decoder_padding(dict(cfg, layout=layout))
+
+    @unittest.skipUnless(HAS_QWEN4, "需要 transformers >= 5.27")
+    def test_qwen4_batched_decoder_padding_and_gradients(self):
+        self.tiny_multimodal()
+        cfg = dict(self.config("qwen4-35b"), model=str(self.work))
+        self.check_decoder_padding(cfg)
+        self.check_micro_batch_gradients(cfg)
 
     def test_loader_without_kernel_keyword(self):
         cfg = self.config("qwen3.5-4b")

@@ -31,38 +31,77 @@ def split_piece(text):
     return text[:mid].rstrip(), text[mid:].lstrip()
 
 
-def translate_document(text, budget, token_count, generate):
-    """编码预算含特殊 token。生成触及解码上限时 generate 返回 None，拆分后重译。"""
-    def piece(value):
-        if token_count(value) <= budget:
-            output = generate(value)
-            if output is not None:
-                if not output.strip():
-                    raise ValueError("模型返回了空译文")
-                return output.strip()
+def translate_document(text, budget, token_count, generate, *, batch_size=1, generate_batch=None):
+    """按原文顺序组批；生成返回 None 时，拆开对应分块并逐块重译。"""
+    def split(value):
         if len(value) == 1:
             raise ValueError("单字符仍超出编码或生成预算")
-        left, right = split_piece(value)
-        return piece(left) + " " + piece(right)
+        return split_piece(value)
 
-    def paragraph(match):
-        line = match.group()
-        if not line.strip():
-            return line
-        return line[:len(line) - len(line.lstrip())] + piece(line.strip()) + line[len(line.rstrip()):]
+    def chunks(value):
+        if token_count(value) <= budget:
+            yield value
+        else:
+            for part in split(value):
+                yield from chunks(part)
 
-    return re.sub(r"[^\r\n\u2028\u2029]+", paragraph, text)
+    def render(value, output):
+        if output is None:
+            return " ".join(render(chunk, generate(chunk)) for part in split(value) for chunk in chunks(part))
+        if not output.strip():
+            raise ValueError("模型返回了空译文")
+        return output.strip()
+
+    result = []
+    pending = []
+
+    def flush():
+        values = [value for _, value in pending]
+        outputs = map(generate, values) if generate_batch is None else generate_batch(values)
+        for (index, value), output in zip(pending, outputs, strict=True):
+            result[index] = render(value, output)
+        pending.clear()
+
+    for line in re.split(r"([\r\n\u2028\u2029]+)", text):
+        value = line.strip()
+        if not value:
+            result.append(line)
+            continue
+        result.append(line[:len(line) - len(line.lstrip())])
+        for i, chunk in enumerate(chunks(value)):
+            if i:
+                result.append(" ")
+            # 记录译文的位置，批次可以跨越原有的换行和留白。
+            pending.append((len(result), chunk))
+            result.append("")
+            if len(pending) == batch_size:
+                flush()
+        result.append(line[len(line.rstrip()):])
+    if pending:
+        flush()
+    return "".join(result)
 
 
 class NllbTranslator:
-    def __init__(self, model, revision, device, budget):
+    def __init__(self, model, revision, device, budget, *, batch_size=1, dtype="auto"):
         import torch
         from transformers import AutoModelForSeq2SeqLM, NllbTokenizer
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.batch_size = batch_size
+        if dtype == "auto":
+            device = torch.device(self.device)
+            precision = torch.float32
+            if device.type == "cuda":
+                with torch.cuda.device(device):
+                    if torch.cuda.is_bf16_supported(including_emulation=False):
+                        precision = torch.bfloat16
+        else:
+            precision = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[dtype]
         # 固定版本的 AutoTokenizer 可能退回通用后端，设置 src_lang 时不会更新语言标记。
         self.tok = NllbTokenizer.from_pretrained(model, revision=revision)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(model, revision=revision).to(self.device).eval()
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(model, revision=revision, dtype=precision).to(self.device).eval()
+        self.model.generation_config.max_length = None
         limit = self.model.config.max_position_embeddings
         self.budget = min(budget, self.tok.model_max_length, limit)
         self.max_new_tokens = limit - 1  # 留出 decoder_start_token。
@@ -75,20 +114,37 @@ class NllbTranslator:
 
         self.tok.src_lang = LANG_CODES[source]
         target_id = self.tok.convert_tokens_to_ids(LANG_CODES[target])
+        eos_id = self.model.config.eos_token_id
 
         def count(value):
             return len(self.tok(value, truncation=False, verbose=False)["input_ids"])
 
         @torch.inference_mode()
+        def generate_ids(value, **kwargs):
+            inputs = self.tok(value, truncation=False, return_tensors="pt", **kwargs).to(self.device)
+            return self.model.generate(**inputs, forced_bos_token_id=target_id, do_sample=False, num_beams=1,
+                                       forced_eos_token_id=None, max_new_tokens=self.max_new_tokens)
+
         def generate(value):
-            inputs = self.tok(value, truncation=False, return_tensors="pt").to(self.device)
-            ids = self.model.generate(**inputs, forced_bos_token_id=target_id, do_sample=False, num_beams=1,
-                                      forced_eos_token_id=None, max_new_tokens=self.max_new_tokens)[0]
-            if ids[-1].item() != self.model.config.eos_token_id or len(ids) - 1 >= self.max_new_tokens:
+            ids = generate_ids(value)[0]
+            if ids[-1].item() != eos_id or len(ids) - 1 >= self.max_new_tokens:
                 return None
             return self.tok.decode(ids, skip_special_tokens=True)
 
-        return translate_document(text, self.budget, count, generate)
+        def generate_batch(values):
+            outputs = []
+            for ids in generate_ids(values, padding=True).tolist():
+                # 跳过 decoder_start_token，只接受解码上限之前的 EOS。
+                try:
+                    end = ids.index(eos_id, 1, self.max_new_tokens)
+                except ValueError:
+                    outputs.append(None)
+                else:
+                    outputs.append(self.tok.decode(ids[:end + 1], skip_special_tokens=True))
+            return outputs
+
+        return translate_document(text, self.budget, count, generate, batch_size=self.batch_size,
+                                  generate_batch=generate_batch if self.batch_size > 1 else None)
 
 
 def translation_metadata(row, target, engine):
@@ -144,10 +200,15 @@ def main(argv=None):
     parser.add_argument("--revision", help="完整的模型提交 SHA；更换仓库时默认解析当前提交并固定")
     parser.add_argument("--max-source-tokens", type=int, default=512, help="每段的输入 token 上限，含语言标记和 EOS")
     parser.add_argument("--device", help="如 cpu、cuda 或 mps，默认优先 CUDA")
+    parser.add_argument("--batch-size", type=int, default=1, help="单篇文档内每次生成的分块数，默认 1")
+    parser.add_argument("--dtype", choices=("auto", "fp32", "bf16", "fp16"), default="auto",
+                        help="模型精度，默认在原生支持 BF16 的 CUDA 设备上用 BF16，其余设备用 FP32")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     if args.max_source_tokens < 3 or len(set(args.target_lang)) != len(args.target_lang):
         parser.error("输入预算至少为 3 token，目标语种不能重复")
+    if args.batch_size < 1:
+        parser.error("--batch-size 至少为 1")
     revision = args.revision
     if revision is None:
         if args.model == MODEL:
@@ -160,7 +221,8 @@ def main(argv=None):
 
     @cache
     def translator():
-        return NllbTranslator(args.model, revision, args.device, args.max_source_tokens)
+        return NllbTranslator(args.model, revision, args.device, args.max_source_tokens,
+                              batch_size=args.batch_size, dtype=args.dtype)
 
     engine = f"nllb:{args.model}@{revision}/src{args.max_source_tokens}"
     sources = read(args.sources)

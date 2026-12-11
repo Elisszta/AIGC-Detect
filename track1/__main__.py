@@ -13,6 +13,7 @@ from track1.experiment import augmentation_options, blind, sources, train_suite
 from track1.ensemble import build_ensemble
 from track1.freeze import freeze, frozen, predict_target
 from track1.network import QWEN_B_FAMILIES
+from track1.train import training_batch
 
 CANDIDATES = ["linear", "xlm-A", "xlm-B", "qwen-A", "qwen-B", "qwen-C", "qwen-D"]
 
@@ -39,6 +40,8 @@ def main():
             cmd.add_argument("--seeds", nargs="+", type=int, default=[41, 73])
             for key, default in (("epochs", 1), ("tokens", 96), ("batch", 1), ("accum", 8), ("save-steps", 100)):
                 cmd.add_argument("--" + key, type=positive, default=default)
+            cmd.add_argument("--micro-batch", type=positive,
+                             help="每次神经网络前向的篇数，须整除 --batch × --accum；省略时沿用 --batch")
             cmd.add_argument("--layout", choices=["windows", "contiguous", "head_tail"], default="windows")
             cmd.add_argument("--lr", type=float)
             cmd.add_argument("--warmup-ratio", type=float, default=0.)
@@ -73,6 +76,7 @@ def main():
             args.models = [m for m in CANDIDATES if m != "linear"] if args.aug_train else CANDIDATES
         try:
             augmentation_options(args)
+            training_batch(args.batch, args.accum, args.micro_batch)
         except ValueError as exc:
             cli.error(str(exc))
     if args.action == "run" and (not 0 <= args.warmup_ratio <= 1 or

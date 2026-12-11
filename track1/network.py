@@ -244,6 +244,7 @@ def shuffled_targets(items, seed, indices=None):
 
 
 def batch(items, pad, device):
+    # 按序列长度从右侧补齐，EOS 即使与 PAD 共用 ID 也保留为有效 token。
     seqs = [s for v in items for s in v["tokens"]]
     length = max(map(len, seqs))
     ids = torch.tensor([s + [pad]*(length-len(s)) for s in seqs], device=device)
@@ -372,13 +373,19 @@ class Detector(nn.Module):
         self.layout = cfg.get("layout", "windows")
 
     def forward(self, ids, mask):
+        decoder = self.family in DECODERS
+        if decoder:
+            # 左补齐先移到右侧，正文从位置 0 开始，卷积、PLE 与池化共享同一序列边界。
+            columns = torch.arange(ids.shape[1], device=ids.device)
+            columns = (columns + mask.long().argmax(-1, keepdim=True)) % ids.shape[1]
+            ids, mask = ids.gather(1, columns), mask.gather(1, columns)
         hidden = self.core(input_ids=ids, attention_mask=mask, return_dict=True).last_hidden_state
         if self.layout == "windows":
-            index = mask.sum(-1)-1 if self.family in DECODERS else torch.zeros_like(mask[:, 0])
+            index = mask.sum(-1)-1 if decoder else torch.zeros_like(mask[:, 0])
             pooled = hidden[torch.arange(len(ids), device=ids.device), index].reshape(-1, 4, hidden.shape[-1])
         else:
             # 同一次注意力计算覆盖全部可见 token，四段各取末位供原有分类头和顺序头使用。
-            start = int(self.family not in DECODERS)
+            start = int(not decoder)
             used = mask.sum(-1) - start - 1
             mid = used // 2
             ends = torch.stack([mid // 2, mid, mid + (used-mid)//2, used], dim=1)
@@ -397,7 +404,7 @@ def validate_aug_loss_weight(weight):
         raise ValueError("aug_loss_weight 须在 (0, 100] 内，且转换为 float32 后仍为正数")
 
 
-def training_loss(outputs, items, variant, aug_loss_weight=1.):
+def training_loss(outputs, items, variant, aug_loss_weight=1., *, aux_scales=None):
     if aug_loss_weight != 1.:
         validate_aug_loss_weight(aug_loss_weight)
     logits, edit, order = outputs
@@ -410,16 +417,30 @@ def training_loss(outputs, items, variant, aug_loss_weight=1.):
     loss = F.cross_entropy(logits.float(), y, reduction=reduction)
     if weights is not None:
         loss = (loss * weights).mean()
+    aux_reduction = reduction
+    if aux_scales is not None:
+        aux_scales = logits.new_tensor(aux_scales, dtype=torch.float32)
+        if weights is not None:
+            aux_scales = aux_scales * weights[:, None]
+        aux_reduction = "none"
     if variant in ("B", "C", "D"):
         target = torch.tensor([v["extent"] for v in items], device=device, dtype=torch.float32)
         valid = target >= 0
         if valid.any():
-            aux = F.smooth_l1_loss(edit[valid].float().sigmoid(), target[valid], reduction=reduction)
-            loss = loss + .5 * (aux if weights is None else (aux * weights[valid]).mean())
+            aux = F.smooth_l1_loss(edit[valid].float().sigmoid(), target[valid], reduction=aux_reduction)
+            if aux_scales is not None:
+                aux = (aux * aux_scales[valid, 0]).sum() / len(items)
+            elif weights is not None:
+                aux = (aux * weights[valid]).mean()
+            loss = loss + .5 * aux
     if variant in ("C", "D"):
         target = torch.tensor([v["order"] for v in items], device=device, dtype=torch.float32)
         valid = target >= 0
         if valid.any():
-            aux = F.binary_cross_entropy_with_logits(order[valid].float(), target[valid], reduction=reduction)
-            loss = loss + .2 * (aux if weights is None else (aux * weights[:, None].expand_as(target)[valid]).mean())
+            aux = F.binary_cross_entropy_with_logits(order[valid].float(), target[valid], reduction=aux_reduction)
+            if aux_scales is not None:
+                aux = (aux * aux_scales[:, 1, None].expand_as(target)[valid]).sum() / len(items)
+            elif weights is not None:
+                aux = (aux * weights[:, None].expand_as(target)[valid]).mean()
+            loss = loss + .2 * aux
     return loss

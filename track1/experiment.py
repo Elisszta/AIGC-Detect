@@ -14,7 +14,7 @@ from track1.runs import catalog, completed, order_evidence, references
 from track1.freeze import freeze, frozen, predict_target
 from track1.network import (DECODERS, MODELS, QWEN4_FAMILIES, QWEN4_FP8, QWEN_B_FAMILIES,
                             encode, tokenizer, validate_aug_loss_weight)
-from track1.train import augmentation_draws, fit_neural, predict_rows, report, save_dev_metrics, save_format_report
+from track1.train import augmentation_draws, fit_neural, predict_rows, report, save_dev_metrics, save_format_report, training_batch
 
 
 def sources(work, *, require_split=False):
@@ -109,6 +109,9 @@ def augmentation_options(args):
 
 
 def train_suite(work, source, split, args, device, models=MODELS, quantized=True):
+    # 执行参数不写入配置或研究记录，已有 run 和更新边界上的断点可直接复用。
+    micro_batch = getattr(args, "micro_batch", None)
+    training_batch(args.batch, args.accum, micro_batch)
     paths = getattr(args, "aug_train", None)
     options = augmentation_options(args)
     split_hash = digest(split)
@@ -187,7 +190,7 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
                                 counts[f'{item["label"]}/{item["lang"]}'].update(item["order"])
                             write(work / f"order-{family}-{key}.json", dict(counts))
                         fit_neural(folder, cfg, enc, dev_enc, dev_rows, pad, device,
-                                   slices=slices)
+                                   slices=slices, micro_batch=micro_batch)
                         gc.collect()
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
