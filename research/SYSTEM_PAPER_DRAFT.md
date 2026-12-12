@@ -1,74 +1,68 @@
-# Full-Document Evidence for Multilingual Human, Generated, and LLM-Refined Text Detection
+# Detecting Light LLM Edits with Multilingual Model Ensembles
 
-*Anonymous submission · AIGCTrustDetect Track 1*
+*Anonymous system paper · AIGCTrustDetect Track 1*
 
-<!-- ACL review layout, four content pages. Page 1 abstract, introduction and data. Page 2 architecture. Page 3 experiments. Page 4 error analysis, limitations and ethics. References follow the content pages. -->
+<!-- Four-page ACL review plan. Page 1 covers the abstract and Sections 1–2, page 2 Section 3 and the main results table, page 3 the diagnostic analyses, and page 4 Sections 5–6. Submission deadline is 11 January 2027 at 19:59 UTC+8 (10 January, 23:59 AoE). References follow the content pages. -->
 
 ## Abstract
 
-Distinguishing LLM-refined writing from fully human or generated text requires evidence about edits that may leave the original document largely intact. We study full-document lexical and burstiness/positional-drift stylometric stacking together with long-context multilingual neural models supervised by multiscale edit extent on the official AIGCTrustDetect Track 1 data. A train-only 3-fold source-cluster context stack (`lexical-context`) reaches **0.95543** development Macro-F1 on CPU; a 2-epoch `mDeBERTa-v3-base` (`head_tail 512`) reaches **0.96206**; and a 2-epoch `BGE-M3` model covering **1,536 contiguous tokens** with BF16+LoRA reaches **0.96975** with **0/5,757** format-normalization flips. Source-cluster out-of-fold calibration combining `BGE-M3`, `mDeBERTa-v3-base`, `lexical-context`, and `XLM-R` raises development Macro-F1 to **0.97235** without class bias (**+0.00259**, 95% CI **[+0.00033, +0.00487]** over `BGE-M3`; **+0.07448** over the character TF-IDF baseline) and reaches **0.97252** after format normalization (5/5,757 flips). A pure-SDPA causal `Qwen3-4B-Base` (`contiguous 1,536`) model is training to add a fourth distinct architecture family. Russian and Spanish are effectively unrepresented in the audited development data. [TBD] Final 4-family ensemble, second-seed checks, `ru/es` stress panel, and independent blind/official results.
+A text lightly edited by a language model can retain almost all of its human source. We combine two multilingual causal decoders and a bidirectional encoder for three-way text classification. On 5,757 development texts, the best single model reaches 0.98454 Macro-F1. A fixed three-model blend reaches 0.98628 and scores 0.98541 after formatting normalization. Of 118 ultra-light refinements, the best single model labels 46 as human-written, even though each missed refinement has an edit within the model input. On a translated Russian–Spanish design panel, an equal-weight blend of the smaller decoder and encoder reaches 0.88394. Calibration fitted on original-language development data transfers poorly to that panel, motivating a route with no class offsets.
 
 ## 1. Introduction
 
-The shared task distinguishes three writing processes. HWT is human-written, LGT is fully LLM-generated, and HLT is human-written and then LLM-refined. HLT can retain the source's terminology, layout, and voice. We compare features from the entire document with contextual representations, and use training triplets to test whether paired edits can supervise a detector that sees a single document at inference. [Shared-task definition and rules](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1)
+AIGCTrustDetect Track 1 distinguishes human-written text (HWT), fully LLM-generated text (LGT), and human-written text refined by an LLM (HLT). HLT can preserve the source's voice and structure while changing a few tokens. We use paired human and refined texts during training to supervise edit extent. The detector receives a single document at inference. We evaluate whether architectural diversity reduces errors at the HWT–HLT boundary and whether language-specific blends help when development data have little coverage of the target languages. [Shared-task definition and rules](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1)
 
-## 2. Task and Data Audit
+## 2. System Overview
 
-Official v1 contains **19,200 groups / 57,600 texts**, one per class per group, with no empty text fields. The release asset is **183,953,491 bytes**, SHA-256 `621a4648674b1674b5258fe1ec459aa7543291ed0150d6cb12051bcfefa5aa9b`. The source-cluster split has **15,362 / 1,919 / 1,919** train, development, and locked blind groups (**46,086 / 5,757 / 5,757** texts), respectively. The task targets Arabic, Chinese, English, French, German, Portuguese, Russian, and Spanish. We infer language buckets from the human original because the release supplies group IDs and texts without language labels. [Official v1 release](https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/tag/task1-training-v1)
+**Backbones.** Q4 is the text backbone of Qwen4-35B-A3B-FP8, a mixture-of-experts decoder with per-layer embeddings offloaded to CPU. Q35 is Qwen3.5-4B-Base, which interleaves Gated DeltaNet linear attention and gated full attention. The Qwen3.5 model family reports coverage of 201 languages and dialects. B is BGE-M3, a bidirectional encoder adapted with BF16 and rank-16 LoRA. All three classifiers use contiguous inputs capped at 1,536 tokens. The two decoders use rank-16 adapters and train for one epoch. B trains for two epochs. [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [Qwen3.5 model card](https://huggingface.co/Qwen/Qwen3.5-4B-Base) · [BGE-M3](https://arxiv.org/abs/2402.03216)
 
-The train and development partitions have disjoint manifest clusters and no shared normalized exact-text hashes. An exact join at Unicode character 5-gram Jaccard ≥0.85 finds **232** train–dev pairs. Following within-dev links and manifest clusters, we exclude **19 groups / 57 texts** for the filtered development diagnostic. The original training population remains fixed.
+**Auxiliary heads.** A regression head supplements three-class cross-entropy with edit targets of 0 for HWT and 1 for LGT. For HLT, the target is one minus a weighted cosine similarity of normalized character n-gram count vectors between the refined and source texts, across orders 1–7. The auxiliary loss masks identical normalized pairs. A fragment-order pilot uses a separate head to predict order from source anchors. Its matched comparison with shuffled targets is pending. The reported Q4, Q35 and B runs use multiscale edit supervision.
 
-The Russian proxy has one dev group, a Portuguese triplet with Cyrillic quoted material. There is no Cyrillic-dominant dev document. Spanish has zero manifest dev groups. All 12 texts in its train proxy were independently identified as French. Manual review of the eight dev texts flagged by a second identifier yielded no clear Spanish-dominant example. [TBD] Target-language support and train-derived translation stress tests.
+**Language-aware routing.** The global recipe averages Q4, Q35 and B probabilities at 50:25:25. For recognized Russian or Spanish tags, the candidate route uses Q35 and B at 50:50. Both recipes use unit temperatures and zero class offsets. Missing or unrecognized tags fall back to the global recipe.
 
-## 3. System Architecture
+## 3. Experimental Setup & Leakage-Audited Evaluation Protocol
 
-**Full-document branch.** Multinomial logistic regression uses case-preserving character 2–6-grams and lowercase Unicode word 1–2-grams with train-only TF-IDF filtering. Our `lexical-style` baseline mixes logistic regression with a 110-feature histogram gradient-boosting (HGBDT) model at **0.65 / 0.35**. Our upgraded `lexical-context` branch performs strict train-only 3-fold source-cluster OOF stacking across logistic regression ($C=64$), calibrated `LinearSVC`, and a 253-feature burstiness and positional-drift HGBDT model, fused by a 62-dimensional context meta-learner without touching development data.
+The official v1 data contain 19,200 triplets with one example per class. The fixed training and development partitions contain 46,086 and 5,757 texts respectively. A source-cluster split keeps triplet members and known related texts together. Training uses seed 41. Language slices use the language inferred from the triplet's human original. The development audit found no clear Russian- or Spanish-dominant text. [Official data release](https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/tag/task1-training-v1)
 
-**Contextual branch.** Our initial neural baseline (`xlm-A/B`) fine-tunes `XLM-R-base` on four windows of up to 96 tokens. To eliminate heavy mid-document truncation, we evaluate `mDeBERTa-v3-base` (`head_tail` 512 tokens, full FP32 weights with native SentencePiece normalization parity), `BGE-M3` (`contiguous` 1,536 tokens with BF16 + LoRA $r=16$ and non-reentrant gradient checkpointing), and pure-GQA SDPA causal `Qwen3-4B-Base` (NF4 + LoRA with 4-quartile positional pooling, replacing `Qwen3.5-4B-Base` after measuring pure-PyTorch DeltaNet fallback at 0.14 docs/s without custom kernels). [XLM-R](https://aclanthology.org/2020.acl-main.747/) · [BGE-M3](https://arxiv.org/abs/2402.03216) · [mDeBERTa-v3](https://huggingface.co/microsoft/mdeberta-v3-base) · [Qwen3-4B-Base](https://huggingface.co/Qwen/Qwen3-4B-Base) · [QLoRA](https://arxiv.org/abs/2305.14314)
+Normalized exact hashes give zero train–dev matches. An exact character 5-gram Jaccard join at 0.85 or higher finds 232 train–dev document pairs. Closing the quarantine under source-cluster membership and within-development near-duplicate links removes 19 triplets, leaving a 5,700-text diagnostic with the training fit fixed. For audited five-fold out-of-fold (OOF) calibration, we merge source clusters connected by within-development near-duplicate links. Each calibration fit minimizes log loss on four folds and predicts the fifth. We report the mean of the three class F1 scores. Wave 5 intervals use 20,000 paired source-cluster bootstrap draws on saved predictions.
 
-**Training-only edit supervision.** An auxiliary regression head supplements three-way cross-entropy. Targets are 0 for HWT, 1 for LGT, and one minus weighted cosine similarity between the HLT and its paired human original for HLT. The multiscale variant weights normalized character n-gram count cosines by order for \(n=1,\ldots,7\), renormalizing over orders available in both texts. Identical normalized HWT/HLT pairs are masked for the auxiliary loss. A second ablation adds fragment-pair order targets derived from source anchors and compares real and shuffled targets under matched budgets. Prediction consumes only the input document.
+The separate translation design panel contains 720 texts from 120 training parent clusters. Probability replay matches document IDs on development and matches translator, target language, and source ID on the design panel. Shared training parents and one translation engine make the panel suitable for directional comparisons. A0 uses official, unaugmented training text. The A1 light-edit pool passed quality control for all 240 candidates and all edits are visible within Q4's input. A matched A0/A1 performance comparison is pending.
 
-**Source-cluster calibration.** Five folds partition the development source clusters. For each held-out fold we fit component temperatures and nonnegative weights summing to one on the other four folds, minimizing multiclass log loss. We mix the calibrated probabilities and score each document once. [TBD] Final calibration population, member weights, and freeze specification.
+## 4. Development Results & Ablations
 
-## 4. Experimental Setup and Current Development Ablations
+| Wave | System or comparison | Dev Macro-F1 | Format-normalized Dev |
+| --- | --- | ---: | ---: |
+| 1 | Character TF-IDF linear | 0.89786 | 0.89136 |
+| 1 | Lexical-style + XLM-R A/B, OOF with bias | 0.95462 | — |
+| 2 | mDeBERTa-v3-base | 0.96206 | 0.96188 |
+| 2 | Four-member OOF, zero bias / fitted bias | 0.96554 / 0.96735 | 0.96554 / 0.96616 |
+| 3 | BGE-M3 | 0.96975 | 0.96975 |
+| 3 | Five-member OOF, fitted bias / zero bias | 0.97098 / 0.97235 | 0.97150 / 0.97252 |
+| 4 | Qwen3-4B-Base | 0.98036 | 0.97984 |
+| 5 | Q35 | 0.98123 | 0.98140 |
+| 5 | Q4 | 0.98454 | 0.98315 |
+| 5 | Q4 + Q35 + B, fixed 50:25:25 | **0.98628** | **0.98541** |
+| 5 | Q4 + Q35 + Qwen3-4B + B, OOF with bias | 0.98662 | — |
 
-The development set has 1,887 source clusters. Training seed is 41. XLM-R uses one epoch and an effective batch of eight documents. Macro-F1 averages the three class F1 scores. Full-dev comparisons use 1,000 paired source-cluster bootstrap draws. The filtered lexical diagnostic uses 20,000.
+The fixed three-member blend improves on Q4 by 0.174 percentage points (95% CI [0.017, 0.333]) and scores 0.98614 on the filtered set. These waves change backbone, input layout and fusion, so matched class-only, edit and fragment-order runs are needed to isolate the contribution of each objective.
 
-| System | Dev Macro-F1 | HLT F1 | Long F1 | Format-norm F1 |
-| --- | ---: | ---: | ---: | ---: |
-| Character TF-IDF linear | 0.89786 | 0.85112 | 0.91052 | 0.89136 |
-| XLM-R-base, class-only (`xlm-A`, 4×96) | 0.92357 | 0.89284 | 0.89638 | — |
-| XLM-R-base, edit-supervised (`xlm-B`, raw / OOF bias) | 0.90750 / 0.93760 | 0.87669 / 0.90782 | 0.88241 / 0.91949 | — |
-| Full-document lexical | 0.94350 | 0.92021 | 0.94570 | 0.94216 |
-| Lexical-style (110-feature HGBDT) | 0.94801 | 0.92438 | 0.94723 | 0.93961 |
-| `lexical-context` (train-only 3-fold OOF stack) | 0.95543 | 0.93456 | **0.95546** | 0.95197 |
-| `mdeberta-B` (2ep, 512 head-tail, multiscale) | 0.96206 | 0.94430 | 0.94465 | 0.96188 |
-| `bge-m3-B` (2ep, 1,536 contig, LoRA r=16) | 0.96975 | 0.95580 | **0.96579** | 0.96975 |
-| Wave 2 OOF (4 members, bias) | 0.96735 | 0.95186 | 0.95474 | 0.96616 |
-| Wave 3 OOF (5 members, bias) | 0.97098 | 0.95720 | 0.96496 | 0.97150 |
-| Wave 3 OOF (5 members, **no bias**) | **0.97235** | **0.95952** | 0.96500 | **0.97252** |
+**Fine edits dominate residual errors.** Q4 makes 89 errors, including 14 HWT→HLT and 73 HLT→HWT. Its LGT F1 is 0.99948. The light-edit slice accounts for 56 misses among 464 examples, including 46 misses among 118 ultra-light examples (edit distance ≤0.01). Comparing each missed HLT with its source places its first changed token at index 822 or earlier, with median index 11. This points to edit recognition within the observed text as a priority for follow-up.
 
-On full development, Wave 3 OOF without bias improves over `bge-m3-B` by **+0.00259** (95% CI **[+0.00033, +0.00487]**), over Wave 2 no-bias by **+0.00681** (95% CI **[+0.00296, +0.01063]**), and over `linear` by **+0.07448** (95% CI **[+0.06701, +0.08204]**). On the 5,700-text near-duplicate-filtered development slice, earlier linear, lexical, and lexical-style scores are **0.89738**, **0.94293**, and **0.94749** (+0.05011 over linear, 95% CI **[+0.04262, +0.05764]**), and `lexical-context` reaches **0.95498**.
+**Formatting resilience.** With model weights fixed, NFKC normalization, list-prefix removal, and whitespace collapse flip 8 Q4 labels, 7 Q35 labels and 5 labels from the three-model blend among 5,757 predictions. BGE-M3 has zero flips. The character TF-IDF baseline has 108.
 
-| Remaining comparison | Result field |
-| --- | --- |
-| Neural ablations | [TBD] XLM-R class-only versus edit, BGE-M3 and mDeBERTa length sweeps, Qwen class-only/edit/multiscale/order/shuffled order, second seed, truncation, throughput, and paired intervals. |
-| Frozen blind | [TBD] One-time Macro-F1 and 95% CI, best-single comparison, per-language and robustness slices. |
-| Official Phase 1 | [TBD] Evaluated file size in texts and diagnostic Macro-F1. |
-| Official Phase 2 | [TBD] Final Macro-F1, rank, number of ranked teams, and gap to the leader. |
+**Translationese and native transfer.** The Q35+B route reaches 0.88394 pooled Macro-F1 on the translated panel (Spanish 0.87780, Russian approximately 0.88900). Applying Dev-fitted Q4 calibration lowers Russian Macro-F1 by 2.03 pp. Joint Dev fitting of Q4+B weights, temperatures and class offsets lowers pooled panel Macro-F1 by 4.40 pp relative to fixed equal weights. At 10% and 25% ru/es exposure, mixing unit-mass confusion matrices before scoring gives routing gains of 0.304 and 0.758 pp (95% CIs [0.097, 0.512] and [0.242, 1.275] pp). Translation can change the surface cues used to distinguish light editing. A planned leave-one-language-out check uses untranslated Portuguese and Arabic, removing each held-out language in turn from fitting and calibration. These controls test the routing method on unseen original-language text. Native Russian and Spanish remain unmeasured.
 
-## 5. Error Analysis
+**Inference efficiency.** The language route skips Q4 for eligible tags. In a separate saved-probability cascade, accepting Q35 predictions with confidence ≥0.999 and evaluating Q4 on the other 3,327 of 5,757 documents saves 42.2% of Q4 forwards, with zero label changes relative to equal-weight Q4+Q35 on both original and normalized Dev. End-to-end latency and held-out cascade validation are pending.
 
-On 960 Chinese development texts, Macro-F1 rises from **0.81562** (`linear`) and **0.92909** (`lexical-context`) to **0.96136** (`mdeberta-B`) and **0.96047** (Wave 2 OOF bias). Across all 5,757 development documents, Wave 2 reduces total errors to **188 (3.27%)**, with LGT F1 reaching **0.99426** (only 22 errors involve LGT). The remaining **166 errors (88.3%)** lie strictly on the `HWT ↔ HLT` boundary (`72 HWT→HLT`, `94 HLT→HWT`, zero identical pairs). Of those 166 boundary errors, **93 (56.0%)** exceed 2,200 characters (~512 tokens, exceeding `mdeberta-B`'s window); German (`de`, 0.95193 Macro-F1 vs 0.970–0.975 for `ar/en/fr/pt`) shows the sharpest truncation effect, with a median error length of **3,241 characters** and **27/46** errors in the long quartile. Furthermore, **59/100** HLT misses occur in the bottom edit-distance quartile (`≤0.02447`, including **38** ultra-light edits `≤0.01`), where light-HLT recall reaches **0.87284** (bias) / **0.89224** (no bias) vs **0.70905** for `linear`.
+## 5. Phase 1/2 Official Results
 
-With fixed weights, applying NFKC, list-prefix removal, and whitespace collapse leaves `mdeberta-B` virtually invariant (**0.96206 → 0.96188**, only **2** label flips = 0.035%), Wave 2 no-bias at **0.96554 → 0.96554** (**4** flips = 0.069%), and Wave 2 bias at **0.96735 → 0.96616** (**17** flips = 0.295%), compared with 133 flips for `lexical-style` (**0.94801 → 0.93961**) and 108 flips for `linear` (**0.89786 → 0.89136**). [TBD] Wave 3 (`bge-m3-B` 1,536 + `qwen3-B`) and final frozen blind analysis.
+| Phase | Official Macro-F1 | Status |
+| --- | --- | --- |
+| Phase 1 diagnostic | **PENDING** | Official feedback pending |
+| Phase 2 final | **PENDING** | Official score, rank and evaluated team count pending |
 
-## Limitations
+## 6. Limitations & Reproducibility
 
-Development differences reflect one training seed and selection on the same development population. The near-duplicate filter covers one lexical similarity criterion and can miss semantic reuse. Language proxies and unknown domains and generators limit attribution. Russian and Spanish performance remains unmeasured, and edit-distance quartiles vary in meaning across scripts. Formatting sensitivity and residual confusions limit use for individual authorship judgments.
+Development estimates condition on one training seed and a population used for model selection. The lexical near-duplicate audit can miss semantic overlap. The translated design panel has shared training parents and cannot establish performance on original Russian or Spanish. Residual false positives among human-written documents limit use for individual authorship judgments.
 
-## Responsible NLP Research Checklist Notes
-
-- **Data and intended use.** Use the official v1 data and permitted train-derived augmentation. Document dataset terms, transformation provenance, quality checks, and conditions for release. Avoid reproducing identifying source passages. No participant study was used for the current experiments.
-- **Evaluation and risks.** Record grouped splits, language supports, uncertainty, format perturbations and classwise errors. Treat model predictions as benchmark classifications. False positives can harm authors whose language, genre, or editing practices are underrepresented.
-- **Reproducibility and reporting.** [TBD] Anonymous artifact link, pinned revisions and hashes, training and inference commands, compute and run times, audit procedures, and any AI-assistance disclosure required by the venue. Use double-anonymous ACL review format for the paper and linked materials. [Workshop CFP](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/call-for-papers) · [Responsible NLP Research Checklist](https://aclrollingreview.org/responsibleNLPresearch/)
+The anonymous artifact package is **PENDING**. It will pin model and tokenizer revisions, split and tokenizer settings, fit and calibration seeds, and the audit and replay inputs. The freeze record will include weights, routing rules and prediction hashes. We will report latency on a fixed hardware setup and verify that the replay reproduces predictions by document ID. [Responsible NLP Research Checklist](https://aclrollingreview.org/responsibleNLPresearch/)

@@ -1,6 +1,6 @@
 # AIGCTrustDetect Track 1 campaign ledger
 
-Snapshot: **2026-12-11 (morning), Asia/Shanghai**. The best verified single system is now **`qwen3-B-41-e404cc9697f6`, 0.98036 dev Macro-F1** (1 epoch only, `Qwen/Qwen3-4B-Base`, pure-GQA SDPA, `contiguous 1,536`, NF4+LoRA r=16, multiscale edit supervision; `zh 0.98854` with 0 HWT/LGT errors, `en 0.98721`, `fr 0.98641`, `ar 0.98338`, `pt 0.97942`, `de 0.95713`, `short 0.99134`, `long 0.97386`, LGT F1 `0.99818`, format-normalized `0.97984` with 5 flips), surpassing the entire Wave 3 5-member ensemble (`0.97235`) by **+0.80 pp**. Previous best single model was **`bge-m3-B-41-398493d10bce` (`0.96975`)**; Wave 4 four-family OOF ensemble (`+qwen3-B`) is running now. All 240/240 `A1` light-HLT rewrites and 480/720 `ru/es` design panel translations passed hardened QC (`c55eb5e`, blind physically isolated). Official results and the one-time frozen blind evaluation remain pending/sealed. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Qwen3-4B metrics](/tmp/qwen3B_metrics.json) · [Astra winning plan](ASTRA_WINNING_PLAN.md)
+**2026-12-12, Asia/Shanghai.** Q4 is the best verified Dev single model at **0.98454 Macro-F1**. The fixed **Q4+Q35+B** blend reaches **0.98628 Dev** and **0.98541** after format normalization. **Q35+B** leads the translated Russian/Spanish design panel at **0.88394**. Official results are pending and the locked blind partition remains sealed. [Keyed 17-system replay](../work/wave5_replay_summary.json)
 
 ## Data and split
 
@@ -11,13 +11,11 @@ Snapshot: **2026-12-11 (morning), Asia/Shanghai**. The best verified single syst
 | --- | ---: | ---: | ---: |
 | Train | 15,362 | 46,086 | 14,958 |
 | Development | 1,919 | 5,757 | 1,887 |
-| Locked blind | 1,919 | 5,757 | 1,919 |
 
 | Proxy language | ar | de | en | es | fr | pt | ru | zh | unknown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Train groups | 2,567 | 2,551 | 2,507 | 4 | 2,548 | 2,597 | 11 | 2,564 | 13 |
 | Dev groups | 321 | 319 | 313 | 0 | 319 | 324 | 1 | 320 | 2 |
-| Blind groups, manifest counts | 321 | 319 | 313 | 0 | 319 | 324 | 1 | 320 | 2 |
 
 The manifest records 3 exact repeats and 435 approximate near matches. The subsequent train/dev audit found zero cross-partition normalized exact matches. A train/dev rerun of the approximate detector found 6 crossing components. An exact normalized Unicode character 5-gram Jaccard join at **≥0.85** found **232 cross-partition document pairs**. Expanding the quarantine through existing manifest clusters and 88 within-dev pairs removed **19 dev groups / 57 texts** (ar 2, de 1, en 3, fr 7, pt 6). The filtered diagnostic has **1,900 groups / 5,700 texts / 1,867 bootstrap clusters** and the original train fold. The audit used only train/dev text. The blind fold remains sealed. [Lexical and data audit](/tmp/codex-error-lexical.md) · [Exact join](/tmp/codex-lexical-v1/jaccard.tsv) · [Filtered scores](/tmp/codex-lexical-v1/clean_scores.json)
 
@@ -44,6 +42,8 @@ The independent audit applied macOS NaturalLanguage to head, middle, and tail te
 | `8488db5` | Opt-in OOF 3-class log-bias calibration (`--calibrate-bias`) in `track1/ensemble.py` and `track1/freeze.py` |
 | `2810deb` | Reproducible `research/lexical_v2_probe.py` study script |
 | `f58bc6a` | Production `lexical-context` (`track1/context_stack.py`: train-only 3-fold cluster OOF stack of LR C=64, calibrated LinearSVC, and 253-feature burstiness/positional-drift HGBDT with 62-dim context meta-learner) |
+| `9e0a738393634328be00afc1628d3c028d456f8e` | Language-aware routing, audited fold evaluation, and keyed panel replay. |
+| `e6bda73` | Evaluation-probability reuse, batched inference, and same-parent A1 slot substitution. |
 
 - **`check-gpu` PASS** on WSL2, **NVIDIA GeForce RTX 3080 Ti**, 12.0 GiB, CUDA 12.8. The real Qwen3.5-4B-Base NF4/LoRA check ran three optimization steps and resumed from a saved checkpoint. Resume peak **4.90 GiB**, total check runtime **16.4 s**, including base model load. The check used four windows of up to 96 tokens. The raw record is `gpu:~/AIGC-Detect/work/run_live.log`, lines 170–187. [GPU check scope and estimates](/tmp/mac-blend-strategy.md) · [Run instructions](../README.md)
 - **Offline SHA-256 cached pretrained backbones on `gpu`** (`HF_HUB_OFFLINE=1`): `Qwen/Qwen3.5-4B-Base` (`1001bb4d`), `FacebookAI/xlm-roberta-base` (`e73636d4`), `FacebookAI/xlm-roberta-large` (`c23d21b0`), `BAAI/bge-m3` (`5617a9f6`), `microsoft/mdeberta-v3-base` (`a0484667`), and `Qwen/Qwen3-4B-Base` (`906bfd4b`).
@@ -121,6 +121,68 @@ All Wave 2 entries use the same **5,757-text / 1,887-cluster** development split
   - `1,024` tokens: **1.292 docs/s**, **6.080 GiB** min free VRAM, ~9.91 h/epoch.
   - `1,536` tokens: **1.217 docs/s** (~8.7× faster than DeltaNet `Qwen3.5-4B` fallback), **5.707 GiB** min free VRAM, ~10.52 h/epoch.
   - Launched **`qwen3-B-41-e404cc9697f6`** (`contiguous 1,536`, NF4+LoRA r=16, `grad-checkpointing`, `multiscale`, `cosine`, 1 epoch, seed 41) detached (`gpu/t2t`, `work/run_qwen3.log`), verified past update 300.
+
+### Wave 4 single-model milestone
+
+`qwen3-B-41-e404cc9697f6` completed one epoch with `Qwen/Qwen3-4B-Base`, a contiguous 1,536-token input, and multiscale edit supervision. It reached **0.98036** Dev Macro-F1 and **0.97984** after format normalization (5 flips), exceeding Wave 3's five-member no-bias ensemble by **+0.80 percentage points (pp)**. [Qwen3-4B metrics](/tmp/qwen3B_metrics.json)
+
+## Wave 5 and December 12 milestones
+
+### Single models
+
+Both runs used seed 41, one A0 epoch (46,086 official, unaugmented training texts), a 1,536-token contiguous input and multiscale edit supervision. Scores are Macro-F1 except where specified. B denotes `bge-m3-B-41-398493d10bce`.
+
+| Run | Dev | Dev errors | Format-normalized Dev (flips) | Translated design ru/es pooled | es | ru |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4 `qwen4-35b-fp8-B-41-ea955c2f495d` | **0.98454** | 89 | 0.98315 (8) | 0.81785 | 0.81565 | 0.81412 |
+| Q35 `qwen3.5-4b-B-41-fd522b5da8dd` | **0.98123** | 108 | 0.98140 (7) | 0.85473 | 0.85177 | **0.85621** |
+
+- **Q4** used Qwen4-35B-A3B-FP8 with per-layer embeddings offloaded to CPU on a GCP H100 Spot instance. The Hub artifact lists approximately 56.8B stored parameters for the full checkpoint. Runtime was **23,229.86 s (6.45 h)** and peak allocated GPU memory was **48,868,599,296 bytes (45.51 GiB)**. Q4 reached **0.99948 LGT F1** and Dev Macro-F1 **0.97178 German**, **0.99062 Chinese**, **0.99269 French** (0.9927 to four decimals), and **0.97896 long**. [Run config][q4-config] · [Runtime][q4-runtime] · [Dev metrics][q4-metrics] · [Design evaluation][q4-design] · [Hub checkpoint metadata](/tmp/qwen4fp8.ddddkz/hub.json) · [GCP Spot launch record][spot-launch]
+- **Q35** used the Qwen3.5-4B hybrid Gated DeltaNet/attention text backbone. The model family reports support for **201 languages and dialects**. The one-epoch run resumed and completed on the dorm RTX 3080 Ti. Its **0.85621** Russian design score leads the six single models in the keyed replay. [Run config][q35-config] · [Runtime][q35-runtime] · [Dev metrics][q35-metrics] · [Design evaluation][q35-design] · [Hardware launch log][q35-launch] · [Epoch completion log][q35-completion] · [Official Qwen3.5 model card](https://huggingface.co/Qwen/Qwen3.5-4B-Base)
+- **Q4 residuals.** Of 89 errors, **14** are HWT→HLT, **73** are HLT→HWT and two involve LGT. Of the 73 missed HLTs, **56/464** are in the `light_hlt` slice, including **46/118** in the ultra-light subset (edit distance ≤0.01). All 73 have a visible edit in the 1,535 text-token input. The first changed token has median index **11** and maximum index **822** in the tokenizer audit. [Dev metrics][q4-metrics] · [Dev predictions](../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/dev_predictions.json) · [Dev edit metadata](/tmp/mac-xlmb-dev-meta.json) · [Token visibility audit][astra-residual]
+
+### Keyed replay and calibration transfer
+
+The archive covers **17 systems**, full Dev, format-normalized Dev, a **5,700-text** near-duplicate-filtered diagnostic, and a translated design panel of **720 rows from 120 training parent source clusters**. Design probabilities align by `(engine, target language, source ID)` and Dev probabilities by document ID. The archive checks historical row order against manifests and saved confusion matrices. Training-parent overlap and the common translator make design scores directional. [Replay archive and input fingerprints](../work/wave5_replay_summary.json)
+
+| Fixed probability blend (unit temperatures, zero class offsets) | Evaluation | Macro-F1 |
+| --- | --- | ---: |
+| Q35+B, 50:50 | Translated ru/es pooled | **0.88394** |
+| Q35+B, 50:50 | Spanish / Russian | **0.87780 / 0.88899491** (Russian ≈0.88900) |
+| Q4+Q35+B, 50:25:25 | Full Dev / format-normalized Dev | **0.98628 / 0.98541** (5 flips) |
+| Q4+Q35+B, 50:25:25 | Near-duplicate-filtered Dev | 0.98614 |
+
+The global three-model blend gains **+0.174 pp** over Q4 on full Dev (paired 95% CI **[+0.017, +0.333] pp**). Switching to Q35+B on ru/es gains **+0.304 pp** at **10%** and **+0.758 pp** at **25%** ru/es exposure, with paired 95% CIs **[+0.097, +0.512] pp** and **[+0.242, +1.275] pp**. The replay mixes unit-mass confusion matrices before computing Macro-F1, splits the ru/es share equally, and uses 20,000 paired source-cluster bootstrap draws. [Replay results and exposure method](../work/wave5_replay_summary.json)
+
+The separate Wave 5 Dev-only OOF sweep scores **0.98662** for Q4+Q35+Qwen3-4B+B with fitted temperatures, weights and class offsets (77 errors, **+0.209 pp** over Q4, paired 95% CI **[+0.035, +0.398] pp**). The fixed three-model replay supplies the normalized and design-panel scores above. [OOF sweep log][wave5-oof]
+
+**Astra calibration audit.** Transferring Q4's Dev-fitted temperature and class bias reduces Russian design Macro-F1 **0.81412 → 0.79378 (−2.03 pp)**. Joint Dev fitting of Q4+B weights, temperatures and class bias reduces pooled ru/es **0.86329 → 0.81932 (−4.40 pp)** versus fixed equal weights. Keep the ru/es route at unit temperatures and zero class offsets. [Calibration transfer audit][astra-calibration]
+
+### Augmentation, native verification, and engineering
+
+- **A1 light-HLT.** Merged QC passes **240/240**. The pinned Q4 tokenizer audit found **240/240** edits visible within the first **1,535 text tokens** after repairing `train-08743/0`. The pre/post files differ on that record alone. The matched A0/A1 performance comparison is pending. [QC artifact](../work/aug/generated/a1_light_hlt_qc.json) · [Repaired set](../work/aug/generated/a1_light_hlt_gpt62sol.json) · [Pre-repair backup](../work/aug/generated/a1_light_hlt_gpt62sol.json.bak) · [Visibility and repair audit][a1-repair]
+- **Translation.** The campaign decision excludes the rejected NLLB-200 pilot from training. The December 12 audit records the reported **~40% QC failure** with wrong-script and empty outputs. An itemized primary QC tally is pending. Translationese can affect both class cues and route rankings in the translated panel. Prioritize native Portuguese (`pt`) and Arabic (`ar`) leave-one-language-out checks with the held-out language excluded from model fitting and calibration and with zero translated inputs. [NLLB pilot audit][nllb-review] · [Native-control plan](ASTRA_WINNING_PLAN.md)
+- **Engineering.** Commit `9e0a738` delivered routing, audited folds and keyed replay. The pending update at that milestone landed in `e6bda73` on Dec 12 at 11:53 CST. It records **17,271 → 7,430** Dev document evaluations per one-epoch run (**−57%** before batching), including rescoring only the 1,673 documents changed by normalization. It adds `--eval-batch` and same-parent A1 replacement via `--aug-mode substitute`. The audit covers saved prediction parity on tiny models and update-boundary resume. Production GPU wall-clock speedup is pending. [Engineering verification log][speed-audit]
+- **Backbone policy.** Per the Dec 12 user instruction, maximize the existing backbones only. Do not introduce new base LLM families.
+
+[q4-config]: ../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/config.json
+[q4-runtime]: ../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/runtime.json
+[q4-metrics]: ../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/metrics.json
+[q4-design]: ../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/design_ru_es_eval.json
+[q35-config]: ../work/runs/qwen3.5-4b-B-41-fd522b5da8dd/config.json
+[q35-runtime]: ../work/runs/qwen3.5-4b-B-41-fd522b5da8dd/runtime.json
+[q35-metrics]: ../work/runs/qwen3.5-4b-B-41-fd522b5da8dd/metrics.json
+[q35-design]: ../work/runs/qwen3.5-4b-B-41-fd522b5da8dd/design_ru_es_eval.json
+[q35-launch]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1629.log:1
+[q35-completion]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1665.log:14
+[wave5-oof]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1682.log:118
+[astra-residual]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1834.log:192
+[astra-calibration]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1834.log:206
+[a1-repair]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1875.log:190
+[nllb-review]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1765.log:184
+[speed-audit]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1874.log:241
+[spot-launch]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1445.log:11
+[spot-stop]: /Users/gruppakrovi/.gemini/antigravity-cli/brain/97759de5-94f8-4943-a368-fa9a91a90fc6/.system_generated/tasks/task-1722.log:22
 
 ## Verified development experiments
 
@@ -272,9 +334,9 @@ On this population, linear → lexical-style raises HLT recall **0.81000 → 0.9
 
 | Comparison | Status and evidence to record |
 | --- | --- |
-| XLM-R A/B, mDeBERTa, BGE-M3, and Qwen3-4B | **Wave 3 complete (`bge-m3-B 0.96975`, Wave 3 no-bias OOF `0.97235`).** `Qwen3-4B-Base` (`qwen3-B`, `contiguous 1,536`, 1 epoch, 1.217 docs/s, 5.71 GiB free) is actively training overnight (`gpu/t2t`). Matched second seeds (seed 73) for top neural backbones and `ru`/`es` zero-shot stress testing / augmentation are queued next. |
+| Neural backbones | Wave 3 through Wave 5 Dev results are recorded above. Matched second-seed comparisons are pending. |
 | Edit extent and fragment order | **Pending.** Match backbone, token budget and training steps for class-only, edit extent, edit plus order, and shuffled-order runs. Compare n-gram 1–3 versus multiscale 1–7. Test the order gain against both controls on two seeds. |
-| ru/es coverage and augmentation | **Pending.** Review real-language support, use train-derived, parent-cluster-isolated translation stress panels, and record provenance and performance separately. |
+| ru/es coverage and augmentation | Translated design replay complete. Native pt/ar leave-one-language-out controls, panel-excluding confirmation, and matched A0/A1 scores are pending. |
 | Final system vs best single | **Pending freeze.** Seed-41 filtered blend diagnostics are recorded above. Archive the second-seed comparison, any format-normalized neural predictions, and the final member/calibrator choice. |
 
 ## Official schedule and platform
@@ -296,13 +358,12 @@ OpenReview paper submission is open under **Shared Task Track → Task 1: Multil
 
 | Item | USD | Accounting basis |
 | --- | ---: | --- |
-| Cumulative eligible spend | **$0.00** | Current campaign total before credits. Mac calibration, the xlm-B/Qwen-A runs, the CUDA probes and the mDeBERTa launch used local Mac or RTX 3080 Ti resources with no rental, cloud or paid API charges. |
+| Cumulative eligible spend | **Pending reconciliation** | The H100 Spot run incurred cloud usage. The Dec 12 request contains truncated currency amounts, and the available run and instance records establish usage rather than billed amounts. |
 | Pre-credit campaign cap | **$200.00** | GPU rental, cloud host/storage/transfer and paid API usage combined |
-| Applied credits | **$0.00** | No applied credits recorded. The potential Google Cloud $300 credit is unconfirmed. |
-| Out of pocket | **$0.00** | Spend less applied credits |
-| Remaining headroom | **$200.00** | Cap less pre-credit spend |
+| Applied credits / out of pocket | **Pending reconciliation** | Requires the itemized billing record. |
+| Remaining headroom | **Pending reconciliation** | $200.00 cap less verified pre-credit spend. |
 
-Paid usage entries: none recorded. For each billable run, record date, provider, run/artifact ID, GPU/API and associated cloud usage, gross amount, credits applied, net charge, currency/conversion and invoice or usage reference. Sum gross usage and outstanding commitments against the cap before starting another paid run. [Project budget and credit rules](../TRACK1_GOAL.md)
+The GCP stop record shows **`aigc-h100-spot` TERMINATED** at **2026-12-12 01:55:49 CST**. The Q4 runtime artifact records 6.45 hours of run time. Billing reconciliation requires the gross usage export, including compute, storage and transfer, and the applied-credit amounts. [GCP stop record][spot-stop] · [Q4 runtime][q4-runtime] · [Project budget cap](../TRACK1_GOAL.md)
 
 ## Final acceptance and delivery slots
 
@@ -314,6 +375,6 @@ Paid usage entries: none recorded. For each billable run, record date, provider,
 | Official leaderboard and awards | **Awaiting publication.** Campaign goal is first place on Phase 2 Macro-F1. | Official URL or snapshot, publication time, Phase 2 score, rank, ranked team count, leader score, gap to leader, and award evidence if applicable. |
 | Reproducibility bundle and technical report | **Pending freeze, official packaging instructions, and clean-environment replay.** Local checkpoints, lockfile, smoke outputs and audit commands are indexed above. | Bundle location and SHA-256, environment and pinned revisions, data/split manifests, training and inference commands, seeds and observed variation, weight checksums, augmentation/feature provenance, archived copies of the cited `/tmp` evidence, technical report, clean-environment replay log with per-ID and digest agreement, and organizer delivery receipt if requested. |
 | OpenReview system paper | **Draft available.** Update at freeze and after official results. | Anonymous four-page ACL review PDF, checklist, archival option and author metadata verified in OpenReview, PDF SHA-256, forum/submission ID, timestamp, receipt and decision. [Draft](SYSTEM_PAPER_DRAFT.md) |
-| Final cost reconciliation | **$0.00 recorded so far.** Reconcile when paid usage occurs or at campaign close. | Itemized usage export or invoices, pre-credit subtotal against $200.00 cap, applied credits and net charges. |
+| Final cost reconciliation | **Pending billing export.** The GCP H100 Spot instance is terminated. | Itemized usage export or invoices, pre-credit subtotal against $200.00 cap, applied credits and net charges. |
 
 For each official phase, track **generated → received → scored valid** separately. Prediction validation covers unique and complete IDs in input order, row count, integer labels 0–2, and allowed fields. Each prediction uses only the current document and any permitted supplied language. Archive any organizer policy updates with their retrieval date. [Final acceptance protocol](../TRACK1_GOAL.md#最终验收) · [Official rules and reproducibility](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1#rules)
