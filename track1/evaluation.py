@@ -6,6 +6,8 @@ import numpy as np
 
 from track1.data import extent, f1_metrics, metrics, normalize
 
+DEFAULT_BOOTSTRAP_DRAWS = 1000
+
 
 def edit_distance(row):
     original, text = normalize(row["original"]), normalize(row["text"])
@@ -50,11 +52,14 @@ def slice_masks(rows, cuts):
                   "light_hlt": edits <= cuts["hlt_edit"][0], "heavy_hlt": edits >= cuts["hlt_edit"][1]}
 
 
-def bootstrap(rows, probs, seed=41):
+def bootstrap(rows, probs, seed=41, draws=DEFAULT_BOOTSTRAP_DRAWS, *, clusters=None):
     """同一 rows/seed 总是使用相同的簇抽样；先合并混淆计数，再求 Macro-F1。"""
-    if not rows:
-        raise ValueError("来源簇 bootstrap 需要评测样本")
-    _, groups = np.unique([r["cluster"] for r in rows], return_inverse=True)
+    clusters = [r["cluster"] for r in rows] if clusters is None else clusters
+    if not rows or len(clusters) != len(rows):
+        raise ValueError("来源簇 bootstrap 需要与评测样本逐篇对齐的簇")
+    if type(draws) is not int or draws < 1:
+        raise ValueError("bootstrap 抽样次数须为正整数")
+    _, groups = np.unique(clusters, return_inverse=True)
     tables = np.zeros((groups.max() + 1, 3, 3), dtype=int)
     np.add.at(tables, (groups, [r["label"] for r in rows], np.argmax(probs, axis=1)), 1)
 
@@ -62,22 +67,27 @@ def bootstrap(rows, probs, seed=41):
         return (2 * np.diag(cm) / np.maximum(cm.sum(0) + cm.sum(1), 1)).mean()
 
     rng = np.random.default_rng(seed)
-    values = np.empty(1000)
-    for i in range(len(values)):
+    values = np.empty(draws)
+    flat = tables.reshape(len(tables), 9)
+    for i in range(draws):
         counts = np.bincount(rng.integers(len(tables), size=len(tables)), minlength=len(tables))
-        values[i] = macro((counts @ tables.reshape(len(tables), 9)).reshape(3, 3))
+        values[i] = macro((counts @ flat).reshape(3, 3))
     return float(macro(tables.sum(0))), values
 
 
 def difference(left, right):
+    if left[1].shape != right[1].shape:
+        raise ValueError("配对 bootstrap 的抽样次数不一致")
     return {"delta": left[0] - right[0], "ci95": np.quantile(left[1] - right[1], [.025, .975]).tolist()}
 
 
-def paired(rows, left, right, seed=41):
-    return difference(bootstrap(rows, left, seed), bootstrap(rows, right, seed))
+def paired(rows, left, right, seed=41, draws=DEFAULT_BOOTSTRAP_DRAWS, *, clusters=None):
+    return difference(bootstrap(rows, left, seed, draws, clusters=clusters),
+                      bootstrap(rows, right, seed, draws, clusters=clusters))
 
 
-def evaluate(rows, probs, slices=None, references=None, interval=False):
+def evaluate(rows, probs, slices=None, references=None, interval=False, *,
+             draws=DEFAULT_BOOTSTRAP_DRAWS, clusters=None):
     result = metrics(rows, probs)
     if slices is not None:
         result["train_quartiles"], masks = slices
@@ -85,9 +95,33 @@ def evaluate(rows, probs, slices=None, references=None, interval=False):
         pred = np.argmax(probs, axis=1)
         result["slices"] = {k: f1_metrics(y[mask], pred[mask]) for k, mask in masks.items()}
     if references or interval:
-        sample = bootstrap(rows, probs)
+        sample = bootstrap(rows, probs, draws=draws, clusters=clusters)
         if interval:
             result["macro_f1_ci95"] = np.quantile(sample[1], [.025, .975]).tolist()
         result["paired_by_cluster"] = {k: dict(run=run, **difference(sample, ref))
                                        for k, (run, ref) in (references or {}).items()}
+    return result
+
+
+def exposure_scenarios(native, ru, es, *, unequal_ru_share=.20):
+    """将 HWT、LGT、HLT 顺序的混淆矩阵按总体份额混合。行是真值，列是预测。"""
+    if not 0 < unequal_ru_share < .25 or unequal_ru_share == .125:
+        raise ValueError("不均衡场景的俄语总体份额应在 (0, 0.25) 内且不能等于 0.125")
+    populations = []
+    for counts in (native, ru, es):
+        cm = np.asarray(counts, dtype=float)
+        total = cm.sum()
+        if cm.shape != (3, 3) or not np.isfinite(total) or total <= 0 or (cm < 0).any():
+            raise ValueError("各总体需要一张非负、总质量为正且有限的 3×3 混淆矩阵")
+        populations.append(cm / total)
+    result = {}
+    for name, weights in (("0%", (1., 0., 0.)), ("10%", (.90, .05, .05)),
+                          ("25%_equal", (.75, .125, .125)),
+                          ("25%_unequal", (.75, unequal_ru_share, .25 - unequal_ru_share))):
+        cm = sum(w * p for w, p in zip(weights, populations, strict=True))
+        denom = cm.sum(0) + cm.sum(1)
+        f1 = np.divide(2 * cm.diagonal(), denom, out=np.zeros(3), where=denom > 0)
+        result[name] = dict(weights=dict(zip(("native", "ru", "es"), weights, strict=True)),
+                            confusion=cm.tolist(), macro_f1=float(f1.mean()),
+                            estimate="translation_sensitivity" if weights[1] else "native_only")
     return result

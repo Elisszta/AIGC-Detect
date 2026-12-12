@@ -11,6 +11,7 @@ from track1 import lexical
 from track1.data import read, test_rows, write
 from track1.experiment import augmentation_options, blind, sources, train_suite
 from track1.ensemble import build_ensemble
+from track1.evaluation import exposure_scenarios
 from track1.freeze import freeze, frozen, predict_target
 from track1.network import QWEN_B_FAMILIES
 from track1.train import training_batch
@@ -28,6 +29,9 @@ def positive(value):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="action", required=True)
+    exposure = sub.add_parser("phase2-exposure", help="根据 native、ru 和 es 的混淆矩阵计算总体 Macro-F1")
+    exposure.add_argument("--confusions", type=Path, required=True, help="含 native、ru、es 三个 3×3 混淆矩阵的 JSON")
+    exposure.add_argument("--unequal-ru-share", type=float, default=.20, help="25%% 不均衡场景中的俄语总体份额，默认 0.20")
     for name in ("prepare", "run", "predict", "freeze", "blind", "ensemble", "check-gpu", "smoke"):
         cmd = sub.add_parser(name)
         if name != "smoke":
@@ -61,16 +65,24 @@ def main():
         if name in ("freeze", "blind"):
             choice = cmd.add_mutually_exclusive_group()
             choice.add_argument("--run-dir", type=Path)
-            choice.add_argument("--ensemble", "--ensemble-spec", type=Path)
+            choice.add_argument("--ensemble", "--ensemble-spec", type=Path, help="版本 1 全局融合或版本 2 语种路由 JSON")
         if name == "ensemble":
             cmd.add_argument("--run-dirs", nargs="+", type=Path, required=True)
             cmd.add_argument("--folds", type=positive, default=5)
+            cmd.add_argument("--fold-map", type=Path, help="含 near_duplicate_pairs 和可选 fold_by_cluster 的开发集审计 JSON")
+            cmd.add_argument("--bootstrap-draws", type=positive, help="配对抽样次数，审计折叠默认 10000，其余默认 1000")
             cmd.add_argument("--calibrate-bias", action="store_true", help="按来源簇折外拟合三类对数偏置，支持单个 run")
             cmd.add_argument("--output", type=Path)
         if name == "predict":
-            cmd.add_argument("--input", type=Path, required=True)
+            cmd.add_argument("--input", type=Path, required=True, help="含 id、text 和可选官方 lang 的 JSON 数组")
             cmd.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
+    if args.action == "phase2-exposure":
+        matrices = read(args.confusions)
+        if not isinstance(matrices, dict) or matrices.keys() != {"native", "ru", "es"}:
+            cli.error("混淆矩阵 JSON 须含 native、ru、es")
+        print(json.dumps(exposure_scenarios(**matrices, unequal_ru_share=args.unequal_ru_share)))
+        return
     if args.action == "run":
         if args.models is None:
             args.models = [m for m in CANDIDATES if m != "linear"] if args.aug_train else CANDIDATES
@@ -101,7 +113,7 @@ def main():
         probs = predict_target(work, target, rows, device)
         write(args.output, [dict(id=r["id"], label=int(p.argmax())) for r, p in zip(rows, probs, strict=True)])
         key = "ensemble_sha256" if "ensemble" in fingerprint else "weights_sha256"
-        print(f"已生成 {len(rows)} 项预测，指纹 {fingerprint[key]}")
+        print(f"已生成 {len(rows)} 项预测，指纹 {fingerprint.get('inference_sha256', fingerprint[key])}")
         return
     with (work / ".training.lock").open("a") as lock:
         try:
@@ -109,8 +121,14 @@ def main():
         except BlockingIOError:
             cli.error("同一工作目录已有训练或评测进程")
         if args.action == "ensemble":
+            fold_map = None
+            if args.fold_map is not None:
+                fold_map = read(args.fold_map)
+                if not isinstance(fold_map, dict):
+                    cli.error("开发集审计 JSON 须为含 near_duplicate_pairs 的对象")
             result = build_ensemble(work, work / "raw/train.json", work / "split.json", args.run_dirs,
-                                    args.output or work / "ensemble.json", args.folds, calibrate_bias=args.calibrate_bias)
+                                    args.output or work / "ensemble.json", args.folds, calibrate_bias=args.calibrate_bias,
+                                    fold_map=fold_map, bootstrap_draws=args.bootstrap_draws)
             print(json.dumps(result["metrics"], ensure_ascii=False))
             return
         if args.action == "freeze":

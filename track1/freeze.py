@@ -9,7 +9,7 @@ import torch
 
 from track1 import lexical
 from track1.data import digest, read, verified_split, write
-from track1.ensemble import predict_ensemble, validate_mix
+from track1.ensemble import predict_ensemble, validate_mix, validate_routing
 from track1.network import QWEN4_FAMILIES
 from track1.runs import catalog, completed, order_evidence, references, reject_control, require_submission_model, run_path, weight_file
 from track1.train import inference_batch, predict_rows
@@ -98,10 +98,14 @@ def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=
         spec = saved.get("ensemble") if saved and run_dir is None else None
     if spec is not None:
         members = spec["members"]
-        if (spec["version"] != 1 or spec["split_sha256"] != split_hash or len(members) < (1 if "bias" in spec else 2)
+        if (spec["version"] not in (1, 2) or spec["split_sha256"] != split_hash or len(members) < (1 if "bias" in spec else 2)
                 or len({m["run"] for m in members}) != len(members)):
             raise ValueError("融合成员或切分指纹不一致")
         validate_mix(spec["weights"], spec["temperatures"], len(members), spec.get("bias", (0., 0., 0.)))
+        if spec["version"] == 2:
+            validate_routing(spec)
+        elif "routing" in spec:
+            raise ValueError("语种路由需要版本 2 融合方案")
         manifests = []
         for m in members:
             folder = run_path(work, m["run"])
@@ -125,6 +129,9 @@ def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=
               code_sha256=hashlib.sha256(json.dumps(code, sort_keys=True).encode()).hexdigest(),
               device=str(device), torch_version=str(torch.__version__),
               autocast=("bf16" if torch.cuda.is_bf16_supported() else "fp16") if device.type == "cuda" else "off")
+    if spec is not None and spec["version"] == 2:
+        fp["inference"] = dict(input="text", optional_input=["lang"], decision="argmax")
+        fp["inference_sha256"] = hashlib.sha256(json.dumps(fp, sort_keys=True).encode()).hexdigest()
     if saved is not None:
         if "comparison_references" in saved:
             refs = saved["comparison_references"]
