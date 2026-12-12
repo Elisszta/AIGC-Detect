@@ -243,12 +243,18 @@ def shuffled_targets(items, seed, indices=None):
     return result
 
 
-def batch(items, pad, device):
-    # 按序列长度从右侧补齐，EOS 即使与 PAD 共用 ID 也保留为有效 token。
+def batch(items, pad, device, *, left_padding=False):
+    # 用长度构造掩码，EOS 即使与 PAD 共用 ID 也保留为有效 token。
     seqs = [s for v in items for s in v["tokens"]]
     length = max(map(len, seqs))
-    ids = torch.tensor([s + [pad]*(length-len(s)) for s in seqs], device=device)
-    mask = torch.arange(length, device=device)[None, :] < torch.tensor(list(map(len, seqs)), device=device)[:, None]
+    lengths = torch.tensor(list(map(len, seqs)), device=device)[:, None]
+    positions = torch.arange(length, device=device)[None, :]
+    if left_padding:
+        ids = torch.tensor([[pad]*(length-len(s)) + s for s in seqs], device=device)
+        mask = positions >= length - lengths
+    else:
+        ids = torch.tensor([s + [pad]*(length-len(s)) for s in seqs], device=device)
+        mask = positions < lengths
     return ids, mask.long()
 
 

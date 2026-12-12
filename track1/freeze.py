@@ -25,7 +25,7 @@ def check_lock(saved, actual):
         raise ValueError("冻结指纹不匹配，请核对模型、切分及推理环境")
 
 
-def member(work, folder, split_hash, single):
+def member(work, folder, split_hash, single, *, eval_batch=1):
     cfg = read(folder / "config.json")
     reject_control(cfg)
     if cfg["split"] != split_hash:
@@ -46,7 +46,7 @@ def member(work, folder, split_hash, single):
                         style_weight=lexical.STYLE_WEIGHT if cfg["candidate"] == "lexical-style" else 0.)
     else:
         settings = dict(layout=cfg.get("layout", "windows"), tokens=cfg["tokens"], quantized=cfg["quantized"],
-                        batch=inference_batch(cfg, single), tokenizer=cfg["model"])
+                        batch=inference_batch(eval_batch), tokenizer=cfg["model"])
         if cfg["family"] == "mdeberta":
             settings["tokenizer_file_order"] = ["spm.model", "tokenizer.json"]
         else:
@@ -70,19 +70,30 @@ def member(work, folder, split_hash, single):
     return result
 
 
-def reference_fingerprints(work, names, split_hash):
+def reference_fingerprints(work, names, split_hash, *, eval_batch=1):
     members = {}
     for name in set(names.values()):
         folder = work / name
-        members[name] = dict(member(work, folder, split_hash, single=False),
+        members[name] = dict(member(work, folder, split_hash, single=False, eval_batch=eval_batch),
                              dev_sha256=digest(folder / "dev_predictions.json"))
     return {key: members[name] for key, name in names.items()}
 
 
-def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=False):
+def frozen_eval_batch(fingerprint):
+    """从首个神经网络成员或参照模型读取冻结的评估批大小。"""
+    members = fingerprint.get("members", [fingerprint])
+    for info in (*members, *fingerprint.get("comparison_references", {}).values()):
+        settings = info.get("inference", {})
+        if "layout" in settings:
+            return settings["batch"]
+    return 1
+
+
+def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=False, eval_batch=None):
     work = Path(work)
     lock = work / "freeze.json"
     saved = read(lock) if lock.exists() else None
+    eval_batch = inference_batch(frozen_eval_batch(saved or {}) if eval_batch is None else eval_batch)
     if (work / "blind.json").exists() and saved is None:
         raise ValueError("盲评缓存缺少对应的 freeze.json")
     if run_dir is not None and ensemble is not None:
@@ -109,7 +120,7 @@ def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=
         manifests = []
         for m in members:
             folder = run_path(work, m["run"])
-            info = member(work, folder, split_hash, single=True)
+            info = member(work, folder, split_hash, single=True, eval_batch=eval_batch)
             if (any(m[k] != info[k] for k in LEGACY)
                     or digest(folder / "dev_predictions.json") != m["dev_sha256"]):
                 raise ValueError(f"融合成员 {folder} 与校准时的指纹不一致")
@@ -120,7 +131,7 @@ def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=
     else:
         run = run_dir if run_dir is not None else saved["run"] if saved else read(work / "winner.json")["dir"]
         target = run_path(work, run)
-        fp = member(work, target, split_hash, single=False)
+        fp = member(work, target, split_hash, single=False, eval_batch=eval_batch)
     device = device or torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     code = {p.name: digest(p) for p in sorted((ROOT / "track1").glob("*.py"))}
     code["research/track1_triplet_pilot.py"] = digest(ROOT / "research/track1_triplet_pilot.py")
@@ -136,14 +147,15 @@ def frozen(work, run_dir=None, ensemble=None, device=None, *, verify_references=
         if "comparison_references" in saved:
             refs = saved["comparison_references"]
             if verify_references:
-                refs = reference_fingerprints(work, {key: info["run"] for key, info in refs.items()}, split_hash)
+                refs = reference_fingerprints(work, {key: info["run"] for key, info in refs.items()}, split_hash,
+                                              eval_batch=eval_batch)
             fp["comparison_references"] = refs
         check_lock(saved, fp)
     return target, fp
 
 
-def freeze(work, run_dir=None, ensemble=None, device=None):
-    target, fp = frozen(work, run_dir, ensemble, device, verify_references=True)
+def freeze(work, run_dir=None, ensemble=None, device=None, *, eval_batch=None):
+    target, fp = frozen(work, run_dir, ensemble, device, verify_references=True, eval_batch=eval_batch)
     # 已有盲评的旧锁保留其历史字段，不能把当前环境追认为首次盲评环境。
     lock = work / "freeze.json"
     if (work / "blind.json").exists():
@@ -162,12 +174,14 @@ def freeze(work, run_dir=None, ensemble=None, device=None):
             require_submission_model(pool[name], evidence)
         winner = work / "winner.json"
         refs = references(list(pool.values()), read(winner)["dir"] if winner.exists() else None)
-        fp["comparison_references"] = reference_fingerprints(work, {k: r.name for k, r in refs.items()}, fp["split_sha256"])
+        fp["comparison_references"] = reference_fingerprints(
+            work, {k: r.name for k, r in refs.items()}, fp["split_sha256"],
+            eval_batch=frozen_eval_batch(fp) if eval_batch is None else eval_batch)
         write(lock, fp)
     return target, fp
 
 
-def predict_target(work, target, rows, device):
+def predict_target(work, target, rows, device, *, eval_batch=1):
     if isinstance(target, dict):
-        return predict_ensemble(work, target, rows, device)
-    return predict_rows(target, rows, device)
+        return predict_ensemble(work, target, rows, device, eval_batch=eval_batch)
+    return predict_rows(target, rows, device, eval_batch=eval_batch)

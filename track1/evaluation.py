@@ -1,10 +1,7 @@
 """训练折固定的诊断切片，以及按来源簇配对的 Macro-F1 区间。"""
-import re
-import unicodedata
-
 import numpy as np
 
-from track1.data import extent, f1_metrics, metrics, normalize
+from track1.data import extent, f1_metrics, format_text, metrics, normalize
 
 DEFAULT_BOOTSTRAP_DRAWS = 1000
 
@@ -18,18 +15,23 @@ def edit_distance(row):
     return float(np.clip(extent(original, text), 0., 1.))
 
 
-def format_text(text):
-    text = unicodedata.normalize("NFKC", text).replace("\r\n", "\n").replace("\r", "\n")
-    # 去掉行首列表标记，保留正文、大小写及词内连字符。
-    text = re.sub(r"(?m)^[^\S\n]*(?:[-*+•◦▪]|\d+[.)])[^\S\n]+", "", text)
-    return " ".join(text.split())
-
-
-def format_probabilities(rows, probs, predict):
-    normalized = [dict(r, text=format_text(r["text"])) for r in rows]
-    if all(a["text"] == b["text"] for a, b in zip(rows, normalized)):
+def format_probabilities(rows, probs, predict, *, reuse_unchanged=True):
+    indices, changed = [], []
+    for i, row in enumerate(rows):
+        text = format_text(row["text"])
+        if text != row["text"]:
+            indices.append(i)
+            changed.append(dict(row, text=text))
+    if not indices:
         return probs
-    return predict(normalized)
+    if not reuse_unchanged:
+        normalized = [dict(row) for row in rows]
+        for i, row in zip(indices, changed):
+            normalized[i] = row
+        return predict(normalized)
+    normalized = probs.copy()
+    normalized[indices] = predict(changed)
+    return normalized
 
 
 def format_metrics(rows, probs, normalized):

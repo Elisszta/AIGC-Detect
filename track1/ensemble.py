@@ -1,5 +1,6 @@
 """从已保存的开发概率做按来源簇折外校准；正式推理只读冻结参数。"""
 import os
+from functools import partial
 
 import numpy as np
 import torch
@@ -140,7 +141,7 @@ def ensemble_folds(rows, folds, fold_map):
 
 
 def build_ensemble(work, source, split, run_dirs, output, folds=5, calibrate_bias=False, *,
-                   fold_map=None, bootstrap_draws=None):
+                   fold_map=None, bootstrap_draws=None, eval_batch=1):
     """通过 completed 校验各成员的 run 目录，支持 qwen3-A/B 与 lexical-style 联合校准。"""
     rows = dataset(source, split, "dev")
     original, groups, row_folds = ensemble_folds(rows, folds, fold_map)
@@ -167,7 +168,7 @@ def build_ensemble(work, source, split, run_dirs, output, folds=5, calibrate_bia
         transformed = run.normalized
         if transformed is None:
             transformed = format_probabilities(rows, run.probs, lambda items: predict_rows(
-                work / run.name, items, device, local_files_only=True))
+                work / run.name, items, device, local_files_only=True, eval_batch=eval_batch))
         format_members.append(transformed)
     normalized = np.stack(format_members)
     labels = np.array([r["label"] for r in rows])
@@ -248,12 +249,14 @@ def language_route(routes, lang):
     return routes.get(tag) if tag in ROUTE_LANGUAGES else None
 
 
-def predict_ensemble(work, spec, rows, device):
+def predict_ensemble(work, spec, rows, device, *, eval_batch=1):
+    predict = predict_rows if eval_batch == 1 else partial(predict_rows, eval_batch=eval_batch)
     global_weights = spec["weights"]
     routes = spec["routing"]["routes"] if spec.get("version") == 2 else None
     if routes is None:
         row_weights = [global_weights] * len(rows)
-        probabilities = [predict_rows(work / m["run"], rows, device, single=True) for m in spec["members"]]
+        probabilities = [predict(work / m["run"], rows, device, single=True) if w != 0. else np.zeros((len(rows), 3))
+                         for m, w in zip(spec["members"], global_weights, strict=True)]
     else:
         selected = [language_route(routes, row.get("lang")) for row in rows]
         row_weights = [global_weights if route is None else route["weights"] for route in selected]
@@ -264,7 +267,7 @@ def predict_ensemble(work, spec, rows, device):
             indices = [i for i, weights in enumerate(row_weights) if weights[j] != 0.]
             scores = np.zeros((len(rows), 3))
             if indices:
-                scores[indices] = predict_rows(work / member["run"], [texts[i] for i in indices], device, single=True)
+                scores[indices] = predict(work / member["run"], [texts[i] for i in indices], device, single=True)
             probabilities.append(scores)
     # 与单篇调用使用相同形状，包括温度缩放和最终三类归一化。
     result = np.empty((len(rows), 3))

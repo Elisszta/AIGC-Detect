@@ -115,6 +115,13 @@ def normalize(s):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s).casefold()).strip()
 
 
+def format_text(text):
+    text = unicodedata.normalize("NFKC", text).replace("\r\n", "\n").replace("\r", "\n")
+    # 去掉行首列表标记，保留正文、大小写及词内连字符。
+    text = re.sub(r"(?m)^[^\S\n]*(?:[-*+•◦▪]|\d+[.)])[^\S\n]+", "", text)
+    return " ".join(text.split())
+
+
 def extent(h, x, target="ngram3"):
     # multiscale 按字符 n-gram 的阶数加权，短文本只在两侧都存在的阶数上归一化。
     orders = {"ngram3": range(1, 4), "multiscale": range(1, 8)}[target]
@@ -346,6 +353,7 @@ def load_augmentation(paths, train, dev, *, source_sha256=None):
     dev_clusters = {r["cluster"] for r in dev}
     dev_texts = {r["text"] for r in dev}
     normalized_dev_texts = {normalize(text) for text in dev_texts}
+    formatted_dev_texts = {normalize(format_text(text)) for text in dev_texts}
     files, seen, engines = {}, set(), Counter()
     for path in paths:
         blob = Path(path).read_bytes()
@@ -365,7 +373,8 @@ def load_augmentation(paths, train, dev, *, source_sha256=None):
             parent = parents.get(record["id"])
             if gid in dev_groups or cluster in dev_clusters:
                 raise ValueError(f"{where} 与 dev 重叠：{gid} / {cluster}")
-            if record["text"] in dev_texts or normalize(record["text"]) in normalized_dev_texts:
+            text = record["text"]
+            if normalize(text) in normalized_dev_texts or normalize(format_text(text)) in formatted_dev_texts:
                 raise ValueError(f"{where} 正文与官方 dev 文本重叠")
             if parent is None or (gid, cluster) != (parent["group"], parent["cluster"]):
                 raise ValueError(f"{where} 无法匹配官方 train 父文与来源簇：{record['id']} / {gid} / {cluster}")
@@ -401,6 +410,24 @@ def load_augmentation(paths, train, dev, *, source_sha256=None):
                    parent_groups=len({r["group"] for r in rows}), source_clusters=len({r["cluster"] for r in rows}),
                    partition="train", dev_group_overlap=0, dev_cluster_overlap=0, exact_dev_text_overlaps=0)
     return rows, summary
+
+
+def substitute_augmentation(train, edits):
+    """将已经过来源校验的 A1 文本写入同组 HLT 位置。"""
+    slots = {r["group"]: i for i, r in enumerate(train) if r["label"] == 2}
+    result, replaced = train.copy(), set()
+    for edit in edits:
+        group = edit["group"]
+        if edit["aug_kind"] != "a1":
+            raise ValueError("--aug-mode substitute 仅支持 A1 HLT 改写")
+        if group not in slots:
+            raise ValueError(f"官方 train 父组缺少 HLT 位置：{group}")
+        if group in replaced:
+            raise ValueError(f"A1 替换父组重复：{group}")
+        i = slots[group]
+        result[i] = dict(train[i], text=edit["text"], aug_kind="a1")
+        replaced.add(group)
+    return result
 
 
 def f1_metrics(y, pred):

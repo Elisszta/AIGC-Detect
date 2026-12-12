@@ -8,13 +8,15 @@ from pathlib import Path
 import torch
 
 from track1 import lexical, linear
-from track1.data import DIGEST, V1_SPLIT_SHA256, dataset, digest, load_augmentation, official, prepare, read, verified_split, write
+from track1.data import (DIGEST, V1_SPLIT_SHA256, dataset, digest, load_augmentation, official, prepare, read,
+                         substitute_augmentation, verified_split, write)
 from track1.evaluation import bootstrap, difference, evaluate, format_metrics, format_probabilities, paired, slice_masks, thresholds
 from track1.runs import catalog, completed, order_evidence, references
-from track1.freeze import freeze, frozen, predict_target
+from track1.freeze import freeze, frozen, frozen_eval_batch, predict_target
 from track1.network import (DECODERS, MODELS, QWEN4_FAMILIES, QWEN4_FP8, QWEN_B_FAMILIES,
                             encode, tokenizer, validate_aug_loss_weight)
-from track1.train import augmentation_draws, fit_neural, predict_rows, report, save_dev_metrics, save_format_report, training_batch
+from track1.train import (augmentation_draws, fit_neural, inference_batch, predict_rows, report, save_dev_metrics,
+                          save_format_report, training_batch)
 
 
 def sources(work, *, require_split=False):
@@ -98,6 +100,7 @@ def augmentation_options(args):
     share = getattr(args, "aug_share", None)
     weight = getattr(args, "aug_loss_weight", 1.)
     mode = getattr(args, "aug_edit_mode", "mask")
+    sampling = getattr(args, "aug_mode", "append")
     if not paths and (share is not None or weight != 1. or mode != "mask"):
         raise ValueError("增强训练参数需要 --aug-train")
     if paths and (set(args.models) & {"linear", *lexical.CANDIDATES}):
@@ -105,12 +108,20 @@ def augmentation_options(args):
     validate_aug_loss_weight(weight)
     if (share is not None and not 0 <= share < 1) or mode not in ("mask", "computed"):
         raise ValueError("aug_share 须在 [0, 1)，aug_edit_mode 须为 mask 或 computed")
-    return dict(aug_share=share, aug_loss_weight=weight, aug_edit_mode=mode)
+    if sampling not in ("append", "substitute"):
+        raise ValueError("aug_mode 须为 append 或 substitute")
+    options = dict(aug_share=share, aug_loss_weight=weight, aug_edit_mode=mode)
+    if paths and sampling == "substitute":
+        if share is not None:
+            raise ValueError("--aug-share 仅用于 --aug-mode append")
+        options["aug_mode"] = sampling
+    return options
 
 
 def train_suite(work, source, split, args, device, models=MODELS, quantized=True):
     # 执行参数不写入配置或研究记录，已有 run 和更新边界上的断点可直接复用。
     micro_batch = getattr(args, "micro_batch", None)
+    eval_batch = inference_batch(getattr(args, "eval_batch", 1))
     training_batch(args.batch, args.accum, micro_batch)
     paths = getattr(args, "aug_train", None)
     options = augmentation_options(args)
@@ -124,6 +135,7 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
     train, dev_rows = (dataset(source, split, name) for name in ("train", "dev"))
     if paths:
         extra, manifest = load_augmentation(paths, train, dev_rows, source_sha256=source_sha)
+    substitute = options.get("aug_mode") == "substitute"
     slices = slice_masks(dev_rows, thresholds(train))
     study = dict(split=split_hash, tokens=args.tokens, batch=args.batch, accum=args.accum, epochs=args.epochs,
                  save_steps=args.save_steps, models={k: [str(path), rev] for k, (path, rev) in models.items()},
@@ -133,9 +145,14 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
         study["lr"] = args.lr
     if paths:
         study["augmentation"] = dict(file_sha256=[f["sha256"] for f in manifest["files"]], **options)
+        draws = 0 if substitute else augmentation_draws(len(train), len(extra), options["aug_share"])
         manifest.update(study["augmentation"], source_sha256=source_sha, split_sha256=split_hash, native_rows=len(train),
-                        aug_draws_per_epoch=augmentation_draws(len(train), len(extra), options["aug_share"]))
-        train.extend(extra)
+                        aug_draws_per_epoch=draws)
+        if substitute:
+            train = substitute_augmentation(train, extra)
+            manifest["substituted_rows"] = len(extra)
+        else:
+            train.extend(extra)
     runs = catalog(work, dev_rows, split_hash)
 
     def matches(run):
@@ -190,7 +207,7 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
                                 counts[f'{item["label"]}/{item["lang"]}'].update(item["order"])
                             write(work / f"order-{family}-{key}.json", dict(counts))
                         fit_neural(folder, cfg, enc, dev_enc, dev_rows, pad, device,
-                                   slices=slices, micro_batch=micro_batch)
+                                   slices=slices, micro_batch=micro_batch, eval_batch=eval_batch)
                         gc.collect()
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
@@ -203,7 +220,8 @@ def train_suite(work, source, split, args, device, models=MODELS, quantized=True
                 elif runs[run_id].normalized is None:
                     # 只为本次请求的旧 run 补推。全局选型可直接使用其余 run 已验证的原文概率。
                     run = runs[run_id]
-                    run.normalized = format_probabilities(dev_rows, run.probs, lambda items: predict_rows(folder, items, device))
+                    run.normalized = format_probabilities(
+                        dev_rows, run.probs, lambda items: predict_rows(folder, items, device, eval_batch=eval_batch))
                     result = read(folder / "metrics.json")
                     save_format_report(folder, dev_rows, run.probs, run.normalized, result)
                     save_dev_metrics(folder, result)
@@ -214,14 +232,15 @@ def predict_one(text, lang=None, *, work=None):
     """对一篇成文返回官方整数标签；lang 为官方可选字段。"""
     work = Path(work or "work")
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    target, _ = frozen(work, device=device)
-    return int(predict_target(work, target, [{"text": text, "lang": lang}], device)[0].argmax())
+    target, fingerprint = frozen(work, device=device)
+    rows = [{"text": text, "lang": lang}]
+    return int(predict_target(work, target, rows, device, eval_batch=frozen_eval_batch(fingerprint))[0].argmax())
 
 
-def blind(work, device, run_dir=None, ensemble=None):
+def blind(work, device, run_dir=None, ensemble=None, *, eval_batch=1):
     source, split = work / "raw/train.json", work / "split.json"
     verified_split(split, source)
-    target, fingerprint = freeze(work, run_dir, ensemble, device)
+    target, fingerprint = freeze(work, run_dir, ensemble, device, eval_batch=eval_batch)
     path = work / "blind.json"
     if path.exists():
         old = read(path)
@@ -232,16 +251,18 @@ def blind(work, device, run_dir=None, ensemble=None):
     rows = dataset(source, split, "blind")
     if not rows:
         raise ValueError("没有独立盲评样本")
-    probs = predict_target(work, target, rows, device)
+    options = {"eval_batch": eval_batch} if eval_batch != 1 else {}
+    probs = predict_target(work, target, rows, device, **options)
     predictions = {target: probs} if not isinstance(target, dict) else {}
     comparisons = {}
     for key, info in fingerprint["comparison_references"].items():
         folder = (work / info["run"]).resolve()
         if folder not in predictions:
-            predictions[folder] = predict_rows(folder, rows, device)
+            predictions[folder] = predict_rows(folder, rows, device, **options)
         comparisons[key] = info["run"], bootstrap(rows, predictions[folder])
     result = {"frozen": fingerprint, "metrics": evaluate(rows, probs, slice_masks(rows, cuts), comparisons, interval=True)}
-    normalized = format_probabilities(rows, probs, lambda items: predict_target(work, target, items, device))
+    normalized = format_probabilities(rows, probs, lambda items: predict_target(work, target, items, device, **options),
+                                      reuse_unchanged=False)
     result["metrics"]["slices"]["format_normalized"] = format_metrics(rows, probs, normalized)
     write(path, result)
     return result

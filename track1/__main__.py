@@ -12,7 +12,7 @@ from track1.data import read, test_rows, write
 from track1.experiment import augmentation_options, blind, sources, train_suite
 from track1.ensemble import build_ensemble
 from track1.evaluation import exposure_scenarios
-from track1.freeze import freeze, frozen, predict_target
+from track1.freeze import freeze, frozen, frozen_eval_batch, predict_target
 from track1.network import QWEN_B_FAMILIES
 from track1.train import training_batch
 
@@ -36,6 +36,11 @@ def main():
         cmd = sub.add_parser(name)
         if name != "smoke":
             cmd.add_argument("--work", type=Path, default=Path("work"))
+        if name in ("run", "predict", "freeze", "blind", "ensemble"):
+            if name in ("predict", "freeze"):
+                cmd.add_argument("--eval-batch", type=positive, help="神经网络每批篇数，沿用冻结记录，无记录时默认 1")
+            else:
+                cmd.add_argument("--eval-batch", type=positive, default=1, help="神经网络评估或推理每批篇数，默认 1")
         if name == "run":
             cmd.add_argument("--models", nargs="+", choices=[*CANDIDATES, "xlm-large-A", "xlm-large-B", "bge-m3-A",
                              "bge-m3-B", "mdeberta-A", "mdeberta-B", "qwen3-A", "qwen3-B", *lexical.CANDIDATES,
@@ -58,6 +63,8 @@ def main():
             cmd.add_argument("--edit-target", choices=["ngram3", "multiscale"], default="ngram3",
                              help="改写监督使用字符 1–3 元组等权距离或 1–7 元组按阶数加权距离")
             cmd.add_argument("--aug-train", type=Path, action="append", help="训练用 A1 或 A2 生成 JSON，可重复指定")
+            cmd.add_argument("--aug-mode", choices=["append", "substitute"], default="append",
+                             help="追加增强文本，或用 A1 改写替换同组的原生 HLT")
             cmd.add_argument("--aug-share", type=float, help="每轮增强篇数占比 [0, 1)，省略时每篇增强文本使用一次")
             cmd.add_argument("--aug-loss-weight", type=float, default=1., help="增强样本的损失权重")
             cmd.add_argument("--aug-edit-mode", choices=["mask", "computed"], default="mask",
@@ -109,8 +116,8 @@ def main():
         if args.input.resolve() == args.output.resolve():
             cli.error("输入、输出需要使用不同的文件名")
         rows = test_rows(args.input)
-        target, fingerprint = frozen(work, device=device)
-        probs = predict_target(work, target, rows, device)
+        target, fingerprint = frozen(work, device=device, eval_batch=args.eval_batch)
+        probs = predict_target(work, target, rows, device, eval_batch=frozen_eval_batch(fingerprint))
         write(args.output, [dict(id=r["id"], label=int(p.argmax())) for r, p in zip(rows, probs, strict=True)])
         key = "ensemble_sha256" if "ensemble" in fingerprint else "weights_sha256"
         print(f"已生成 {len(rows)} 项预测，指纹 {fingerprint.get('inference_sha256', fingerprint[key])}")
@@ -128,15 +135,15 @@ def main():
                     cli.error("开发集审计 JSON 须为含 near_duplicate_pairs 的对象")
             result = build_ensemble(work, work / "raw/train.json", work / "split.json", args.run_dirs,
                                     args.output or work / "ensemble.json", args.folds, calibrate_bias=args.calibrate_bias,
-                                    fold_map=fold_map, bootstrap_draws=args.bootstrap_draws)
+                                    fold_map=fold_map, bootstrap_draws=args.bootstrap_draws, eval_batch=args.eval_batch)
             print(json.dumps(result["metrics"], ensure_ascii=False))
             return
         if args.action == "freeze":
-            _, fingerprint = freeze(work, args.run_dir, args.ensemble, device)
+            _, fingerprint = freeze(work, args.run_dir, args.ensemble, device, eval_batch=args.eval_batch)
             print(json.dumps(fingerprint, ensure_ascii=False))
             return
         if args.action == "blind":
-            print(json.dumps(blind(work, device, args.run_dir, args.ensemble), ensure_ascii=False))
+            print(json.dumps(blind(work, device, args.run_dir, args.ensemble, eval_batch=args.eval_batch), ensure_ascii=False))
             return
         if args.action == "run" and device.type != "cuda" and set(args.models) - {"linear", *lexical.CANDIDATES}:
             cli.error("正式神经网络训练需要 WSL2 中可访问的 CUDA GPU。本机可运行 smoke 或选择 "
