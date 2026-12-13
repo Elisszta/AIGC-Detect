@@ -48,6 +48,40 @@ class LoloWorkspaceTest(unittest.TestCase):
         selection = json.loads((path.parent / "split.json").read_bytes())["groups"]
         return selection, json.loads(path.read_bytes())
 
+    def test_evaluate_48h_cli_accepts_explicit_prediction_files_without_model_runs(self):
+        argv = ["lolo_routing", "evaluate-48h", "--stage", "full", "--work", str(self.work)]
+        for lang in lolo.LANGUAGES:
+            lolo.prepare_lolo(self.work, lang)
+            _, panels, _ = lolo.native_partition(self.work, *lolo.official_train_dev(self.work), lang)
+            for model in lolo.NATIVE_MODELS:
+                for panel, groups in panels.items():
+                    path = self.work / f"{lang}-{model}-{panel}.json"
+                    records = []
+                    hlt = [1., 0., 0.] if model == "Q4" else [.1, 0., .9]
+                    for id_, label, _ in lolo.native_examples(groups):
+                        p = hlt if label == 2 else np.eye(3)[label].tolist()
+                        records.append(dict(id=id_, p=p))
+                    path.write_bytes(lolo.json_bytes(records))
+                    argv.extend(["--predictions", lang, model, panel, str(path)])
+
+        output = io.StringIO()
+        with (patch("sys.argv", argv), redirect_stdout(output),
+              patch.object(lolo, "read_native_run", side_effect=AssertionError("显式预测不应读取模型目录"))):
+            lolo.main()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["decision"], "ACCEPT")
+        self.assertEqual(report["prediction_source"], "explicit_overrides")
+        self.assertNotIn("complete_models", report["checks"])
+        self.assertEqual(report["pooled_excluded_train_lgt_f1"], {"G": 1., "R": 1.})
+        self.assertEqual(report["pooled_dev_lgt_f1"], {"G": 1., "R": 1.})
+        output = io.StringIO()
+        with (patch("sys.argv", argv), redirect_stdout(output),
+              patch.object(lolo, "OFFICIAL_SOURCE_SHA256", self.source_sha)):
+            lolo.main()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["decision"], "REJECT")
+        self.assertFalse(report["checks"]["complete_models"])
+
     def test_both_holdouts_exclude_entire_clusters_and_keep_triplets(self):
         for lang, other, dev_groups, dev_clusters in (("pt", "ar", 3, 2), ("ar", "pt", 2, 1)):
             with self.subTest(lang=lang):
@@ -244,6 +278,99 @@ class BootstrapAndGateTest(unittest.TestCase):
                 self.assertEqual(result["mean_delta"], mean)
         self.assertEqual(lolo.astra_gate({"pt": .1}),
                          dict(verdict="incomplete", delta_by_language={"pt": .1}, mean_delta=None))
+
+
+class Routing48hTest(unittest.TestCase):
+    def test_stratified_paired_bootstrap_preserves_each_languages_cluster_count(self):
+        good = np.eye(3, dtype=int)
+        bad = np.array([[1, 0, 0], [0, 1, 0], [1, 0, 0]])
+        pt = np.array([[bad * 2, good * 2], [good, bad]])
+        ar = np.array([[bad, good], [good, good], [bad * 3, good * 3]])
+        draws = 300
+        rng = np.random.default_rng(41)
+        expected = np.zeros(draws)
+        for stratum in (pt, ar):
+            for i in range(draws):
+                indices = rng.integers(len(stratum), size=len(stratum))
+                g, r = stratum[indices].sum(axis=0)
+                expected[i] += float(lolo.exact_macro_f1(r) - lolo.exact_macro_f1(g)) / 2
+        np.testing.assert_allclose(lolo.stratified_delta([pt, ar], draws), expected, atol=1e-15)
+
+    def test_pt_only_requires_positive_excluded_and_inclusive_dev_floor(self):
+        for excluded, dev, decision in (
+            (Fraction(1, 1000), -Fraction(1, 200), "PROCEED_AR"),
+            (0, 0, "REJECT_ABORT_AR"),
+            (Fraction(1, 1000), -Fraction(6, 1000), "REJECT_ABORT_AR"),
+        ):
+            with self.subTest(excluded=excluded, dev=dev):
+                result = lolo.routing_gate("pt-only", {"pt": dict(excluded_train=excluded, dev=dev)}, {})
+                self.assertEqual(result["decision"], decision)
+
+    def test_full_gate_checks_every_threshold(self):
+        clean = np.eye(3, dtype=int) * 1000
+        lgt_at_floor = np.array([[997, 3, 0], [3, 997, 0], [0, 0, 1000]])
+        lgt_drop = clean.copy()
+        lgt_drop[1] = [10, 990, 0]
+        for pt, ar, pt_dev, ar_dev, lower, r_dev, failure in (
+            (5, 5, -5, 5, .001, clean, None),
+            (5, 5, 0, 0, .001, lgt_at_floor, None),
+            (0, 20, 0, 0, .001, clean, "pt_excluded_train_positive"),
+            (20, 0, 0, 0, .001, clean, "ar_excluded_train_positive"),
+            (4, 5, 0, 0, .001, clean, "excluded_train_mean"),
+            (5, 5, 0, 0, 0., clean, "bootstrap_lower_positive"),
+            (5, 5, -5, 4, .001, clean, "dev_mean"),
+            (5, 5, -6, 6, .001, clean, "dev_language_floor"),
+            (5, 5, 0, 0, .001, lgt_drop, "pooled_dev_lgt_floor"),
+        ):
+            effects = {lang: dict(excluded_train=Fraction(e, 1000), dev=Fraction(d, 1000))
+                       for lang, e, d in zip(lolo.LANGUAGES, (pt, ar), (pt_dev, ar_dev), strict=True)}
+            tables = {lang: dict(excluded_train=np.array([[clean, lgt_at_floor]]), dev=np.array([[clean, r_dev]]))
+                      for lang in lolo.LANGUAGES}
+            with self.subTest(failure=failure), patch.object(lolo, "stratified_delta", return_value=np.array([lower])):
+                report = lolo.routing_gate("full", effects, tables)
+                self.assertEqual(report["decision"], "REJECT" if failure else "ACCEPT")
+                self.assertEqual([key for key, value in report["checks"].items() if not value], [failure] if failure else [])
+
+    def test_evaluate_48h_cli_selects_stage_and_custom_root(self):
+        for stage in ("pt-only", "full"):
+            for flags, allowed in (([], True), (["--lang-tag-allowed"], True), (["--no-lang-tag-allowed"], False)):
+                output = io.StringIO()
+                argv = ["lolo_routing", "evaluate-48h", "--stage", stage, "--work", "fixture",
+                        "--out-root", "results", *flags]
+                with (self.subTest(stage=stage, flags=flags), patch("sys.argv", argv), redirect_stdout(output),
+                      patch.object(lolo, "evaluate_48h", return_value={"lang_tag_allowed": allowed}) as evaluate):
+                    lolo.main()
+                    evaluate.assert_called_once_with(Path("fixture"), Path("results"), stage,
+                                                     lang_tag_allowed=allowed, predictions=None)
+                    self.assertEqual(json.loads(output.getvalue()), {"lang_tag_allowed": allowed})
+
+    def test_full_gate_rejects_pooled_excluded_train_lgt_drop_even_when_dev_passes(self):
+        tables = {
+            "pt": dict(excluded_train=np.array([[[[2100, 0, 900], [0, 3000, 0], [900, 0, 2100]],
+                                                 [[2900, 100, 0], [220, 2780, 0], [0, 0, 3000]]]]),
+                       dev=np.array([[np.eye(3, dtype=int) * 400] * 2])),
+            "ar": dict(excluded_train=np.array([[[[1500, 0, 664], [0, 2164, 0], [664, 0, 1500]],
+                                                 [[2073, 91, 0], [99, 2065, 0], [0, 0, 2164]]]]),
+                       dev=np.array([[np.eye(3, dtype=int) * 245] * 2])),
+        }
+        for panel, docs in (("excluded_train", 15492), ("dev", 1935)):
+            np.testing.assert_array_equal(sum(tables[lang][panel].sum(axis=(0, 2, 3)) for lang in lolo.LANGUAGES),
+                                          [docs, docs])
+        effects = {}
+        for lang, panels in tables.items():
+            effects[lang] = {}
+            for panel, counts in panels.items():
+                g, r = counts.sum(axis=0)
+                effects[lang][panel] = lolo.exact_macro_f1(r) - lolo.exact_macro_f1(g)
+        report = lolo.routing_gate("full", effects, tables)
+        self.assertEqual(report["decision"], "REJECT")
+        self.assertEqual(report["pooled_excluded_train_lgt_f1"], {"G": 1., "R": .95})
+        self.assertEqual(report["pooled_excluded_train_lgt_delta"], -.05)
+        self.assertEqual(report["pooled_dev_lgt_f1"], {"G": 1., "R": 1.})
+        self.assertEqual(report["pooled_dev_lgt_delta"], 0.)
+        self.assertEqual(report["pooled_lgt_f1_exact"]["excluded_train"], {"G": "1", "R": "19/20", "delta": "-1/20"})
+        self.assertEqual([check for check, passed in report["checks"].items() if not passed],
+                         ["pooled_excluded_train_lgt_floor"])
 
 
 if __name__ == "__main__":

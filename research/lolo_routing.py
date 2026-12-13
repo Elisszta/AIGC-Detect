@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+from track1.data import DIGEST as OFFICIAL_SOURCE_SHA256, digest
+
 # 该官方 v1 清单已校验 train、dev、blind 的来源簇互斥。
 OFFICIAL_SPLIT_SHA256 = "7c777eb6938483b8cd94d320384ced00057c0503591ef7b9ae63c044f3616934"
 # 固定清单的 groups 是平坦映射，条目值为 [partition, language, source_cluster]。
@@ -21,6 +23,12 @@ TRAIN_DEV_ENTRY = re.compile(
 )
 LANGUAGES = ("pt", "ar")
 CLASSES = ("HWT", "LGT", "HLT")
+NATIVE_MODELS = ("Q4", "Q35", "B")
+NATIVE_PANELS = ("excluded_train", "dev")
+SUSPICIOUS_LANGUAGES = {"ru", "es", "unknown"}
+A1_BANDS = ("ultra_light", "light")
+A1_FILE = Path("aug/generated/a1_light_hlt_gpt62sol.json")
+ROUTING_WEIGHTS = {"G": {"Q4": .5, "Q35": .25, "B": .25}, "R": {"Q35": .5, "B": .5}}
 RECIPES = {
     "global": {"Q35_lolo": .5, "B_lolo": .5},
     "route_q4_q35_b": {"Q4_lolo": .5, "Q35_lolo": .25, "B_lolo": .25},
@@ -29,6 +37,7 @@ RECIPES = {
 BOOTSTRAP_DRAWS = 20_000
 BOOTSTRAP_SEED = 41
 MAX_LANGUAGE_LOSS = Fraction(1, 200)
+MAX_POOLED_LGT_LOSS = Fraction(3, 1000)
 
 
 def sha256(blob):
@@ -40,13 +49,25 @@ def json_bytes(value):
             + "\n").encode("utf-8")
 
 
-def read_artifact(path):
+def reject_blind_path(path):
     for candidate in (path, path.resolve()):
-        if candidate.name.lower() == "train.json" or any(
+        if any(
             re.search(r"(?:^|[_.-])blind(?:$|[_.-])", part, re.IGNORECASE) for part in candidate.parts
         ):
             raise ValueError(f"LOLO 只能读取切分清单与开发集概率，收到 {path}")
+
+
+def read_artifact(path):
+    reject_blind_path(path)
+    if any(candidate.name.lower() == "train.json" for candidate in (path, path.resolve())):
+        raise ValueError(f"LOLO 只能读取切分清单与开发集概率，收到 {path}")
     return path.read_bytes()
+
+
+def decode_artifact(blob, source_sha):
+    if sha256(blob) in (source_sha, OFFICIAL_SPLIT_SHA256):
+        raise ValueError("禁止将完整官方原始文件或切分索引作为 LOLO 产物解码")
+    return json.loads(blob)
 
 
 def official_train_dev(work):
@@ -138,10 +159,73 @@ def dev_examples(selection):
             for label in range(len(CLASSES))]
 
 
+def native_partition(work, source_sha, groups, lang):
+    selection, parent, artifacts = _lolo_artifacts(source_sha, groups, lang)
+    verify_workspace(work / f"lolo_{lang}", artifacts)
+    holdout = {cluster for _, language, cluster in groups.values() if language == lang}
+    suspicious = {cluster for phase, language, cluster in groups.values()
+                  if phase == "train" and language in SUSPICIOUS_LANGUAGES}
+    train = {gid: entry for gid, entry in selection.items() if entry[0] == "train" and entry[2] not in suspicious}
+    panels = {
+        "excluded_train": {gid: entry for gid, entry in groups.items() if entry[0] == "train" and entry[1] == lang},
+        "dev": {gid: entry for gid, entry in selection.items() if entry[0] == "dev"},
+    }
+    clusters = {entry[2] for entry in train.values()}
+    overlap = dict(parent["cluster_overlap"], **{
+        "train/holdout_lang": len(clusters & holdout),
+        "train/suspicious_ru_es_unknown": len(clusters & suspicious),
+    })
+    if not train or any(overlap.values()):
+        raise ValueError(f"{lang} 的原生 LOLO 训练为空或存在来源簇泄漏：{overlap}")
+    counts = {name: dict(group_counts(subset), docs=len(subset) * len(CLASSES))
+              for name, subset in (("train", train), *panels.items())}
+    audit = dict(holdout_lang=lang, official_source_sha256=source_sha, official_split_sha256=OFFICIAL_SPLIT_SHA256,
+                 parent_lolo_split_sha256=parent["lolo_split_sha256"], training_groups_sha256=sha256(json_bytes(train)),
+                 class_order=list(CLASSES), augmentation=False, counts=counts, cluster_overlap=overlap,
+                 blind_disjointness_basis=parent["blind_disjointness_basis"], suspicious_clusters=len(suspicious))
+    return train, panels, audit
+
+
+def native_examples(groups):
+    return [(f"{gid}/{label}", label, cluster) for gid, (_, _, cluster) in sorted(groups.items())
+            for label in range(len(CLASSES))]
+
+
+def a1_records(work, lang, excluded, source_sha):
+    path = work / A1_FILE
+    if not path.exists():
+        return {}, None
+    blob = read_artifact(path)
+    records = decode_artifact(blob, source_sha)
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise ValueError(f"{path} 需要 A1 记录数组")
+    selected = {}
+    for record in records:
+        gid = record.get("parent_group_id")
+        if not isinstance(gid, str):
+            raise ValueError(f"{path} 含无效的 A1 父组 ID")
+        if record.get("lang") != lang and gid not in excluded:
+            continue
+        if (gid not in excluded or record.get("lang") != lang or record.get("id") != f"{gid}/0"
+                or record.get("source_cluster_id") != excluded[gid][2] or gid in selected
+                or record.get("source_lang", lang) != lang or record.get("target_lang", lang) != lang
+                or record.get("label") != 2 or record.get("edit_band") not in A1_BANDS
+                or not isinstance(record.get("text"), str) or not record["text"].strip()):
+            raise ValueError(f"{path} 的 A1 父文缺失、重复、跨语种或元数据无效：{gid}")
+        selected[gid] = record
+    if not selected or (source_sha == OFFICIAL_SOURCE_SHA256 and len(selected) != 32):
+        raise ValueError(f"{path} 的 {lang} A1 父文数量不符：{len(selected)}")
+    return selected, sha256(blob)
+
+
+def a1_id(gid):
+    return f"{gid}/a1"
+
+
 def load_probabilities(path, ids, split_sha):
     """接受项目的 {id, p} 数组，也接受附训练切分指纹的 records 对象。"""
     blob = read_artifact(path)
-    saved = json.loads(blob)
+    saved = decode_artifact(blob, OFFICIAL_SOURCE_SHA256)
     provenance = "caller_supplied"
     if isinstance(saved, dict):
         if saved.get("training_split_sha256") != split_sha or saved.get("augmentation") is not False:
@@ -149,9 +233,15 @@ def load_probabilities(path, ids, split_sha):
         if saved.get("class_order", list(CLASSES)) != list(CLASSES):
             raise ValueError(f"{path} 的概率列顺序须为 {', '.join(CLASSES)}")
         saved, provenance = saved.get("records"), "lolo_split_and_no_augmentation_declared"
+    return index_probabilities(saved, ids, path), dict(sha256=sha256(blob), training_provenance=provenance)
+
+
+def index_probabilities(saved, ids, path):
     if not isinstance(saved, list):
         raise ValueError(f"{path} 需要含 id 和 p 的预测记录数组")
     expected, indexed = set(ids), {}
+    if len(expected) != len(ids):
+        raise ValueError(f"{path} 的评估切片含重复 ID")
     for record in saved:
         if not isinstance(record, dict) or not isinstance(record.get("id"), str):
             raise ValueError(f"{path} 含无效预测 ID")
@@ -165,7 +255,7 @@ def load_probabilities(path, ids, split_sha):
         indexed[key] = vector
     if len(indexed) != len(ids):
         raise ValueError(f"{path} 缺少 {len(ids) - len(indexed)} 条切片预测")
-    return np.asarray([indexed[key] for key in ids]), dict(sha256=sha256(blob), training_provenance=provenance)
+    return np.asarray([indexed[key] for key in ids]).reshape(-1, len(CLASSES))
 
 
 def class_f1(confusion):
@@ -260,6 +350,214 @@ def evaluate_lolo(work, predictions):
                 max_language_loss=float(MAX_LANGUAGE_LOSS), by_language=results, astra_gate=gates)
 
 
+def stratified_delta(tables, draws=BOOTSTRAP_DRAWS, seed=BOOTSTRAP_SEED):
+    """分语种抽取来源簇，每次对 G、R 使用相同的簇样本，再对两语增益取等权平均。"""
+    rng = np.random.default_rng(seed)
+    delta = np.zeros(draws)
+    for language_tables in tables:
+        scores = bootstrap_macro_f1(language_tables, draws, rng)
+        delta += (scores[:, 1] - scores[:, 0]) / len(tables)
+    return delta
+
+
+def blend_routing(probabilities):
+    return [sum(weight * probabilities[model] for model, weight in weights.items())
+            for weights in ROUTING_WEIGHTS.values()]
+
+
+def routing_panel(examples, probabilities):
+    _, labels, clusters = zip(*examples, strict=True)
+    tables = cluster_confusions(labels, clusters, blend_routing(probabilities))
+    g, r = tables.sum(axis=0)
+    delta = exact_macro_f1(r) - exact_macro_f1(g)
+    return dict(G=metrics(g), R=metrics(r), delta=float(delta)), delta, tables
+
+
+def routing_gate(stage, effects, tables):
+    pt_pass = effects["pt"]["excluded_train"] > 0 and effects["pt"]["dev"] >= -MAX_LANGUAGE_LOSS
+    if stage == "pt-only":
+        return dict(decision="PROCEED_AR" if pt_pass else "REJECT_ABORT_AR",
+                    checks=dict(pt_excluded_train_positive=effects["pt"]["excluded_train"] > 0,
+                                pt_dev_floor=effects["pt"]["dev"] >= -MAX_LANGUAGE_LOSS))
+    excluded = [effects[lang]["excluded_train"] for lang in LANGUAGES]
+    dev = [effects[lang]["dev"] for lang in LANGUAGES]
+    mean_excluded = sum(excluded) / len(excluded)
+    mean_dev = sum(dev) / len(dev)
+    draws = stratified_delta([tables[lang]["excluded_train"] for lang in LANGUAGES])
+    ci = np.quantile(draws, [.025, .975]).tolist()
+    checks = dict(pt_excluded_train_positive=excluded[0] > 0, ar_excluded_train_positive=excluded[1] > 0,
+                  excluded_train_mean=mean_excluded >= MAX_LANGUAGE_LOSS, bootstrap_lower_positive=ci[0] > 0,
+                  dev_mean=mean_dev >= 0, dev_language_floor=min(dev) >= -MAX_LANGUAGE_LOSS)
+    lgt_report, lgt_exact = {}, {}
+    for panel in NATIVE_PANELS:
+        pooled = sum(tables[lang][panel].sum(axis=0) for lang in LANGUAGES)
+        f1 = {recipe: Fraction(2 * int(cm[1, 1]), max(int(cm[1, :].sum() + cm[:, 1].sum()), 1))
+              for recipe, cm in zip(ROUTING_WEIGHTS, pooled, strict=True)}
+        delta = f1["R"] - f1["G"]
+        checks[f"pooled_{panel}_lgt_floor"] = delta >= -MAX_POOLED_LGT_LOSS
+        lgt_report[f"pooled_{panel}_lgt_f1"] = {recipe: float(score) for recipe, score in f1.items()}
+        lgt_report[f"pooled_{panel}_lgt_delta"] = float(delta)
+        lgt_exact[panel] = dict(G=str(f1["G"]), R=str(f1["R"]), delta=str(delta))
+    return dict(decision="ACCEPT" if all(checks.values()) else "REJECT", checks=checks,
+                mean_excluded_train_delta=float(mean_excluded), mean_dev_delta=float(mean_dev),
+                excluded_train_ci95=ci, pooled_lgt_f1_exact=lgt_exact, **lgt_report)
+
+
+def read_native_run(folder, audit, model):
+    from research.fit_native_lolo import EFFECTIVE_BATCH, read_resume_state, verified_recipe
+
+    manifest_path = folder / "manifest.json"
+    source_sha = audit["official_source_sha256"]
+    manifest = decode_artifact(read_artifact(manifest_path), source_sha)
+    if not isinstance(manifest, dict) or any(manifest.get(k) != v for k, v in audit.items()):
+        raise ValueError(f"{manifest_path} 的训练切分或来源簇记录不符")
+    cfg = dict(verified_recipe(model), split=audit["training_groups_sha256"])
+    updates = cfg["epochs"] * math.ceil(audit["counts"]["train"]["docs"] / EFFECTIVE_BATCH)
+    completion = manifest.get("completion")
+    if (manifest.get("model") != model or manifest.get("config") != cfg or manifest.get("expected_updates") != updates
+            or not isinstance(completion, dict) or completion.get("updates") != updates
+            or not isinstance(completion.get("predictions_sha256"), dict)):
+        raise ValueError(f"{folder} 的固定轮次训练或预测未完整记录")
+    config_path, weights, resume = folder / "config.json", folder / "best.pt", folder / "resume.pt"
+    if decode_artifact(read_artifact(config_path), source_sha) != cfg:
+        raise ValueError(f"{config_path} 的配方与运行清单不一致")
+    reject_blind_path(weights)
+    if weights.is_symlink() or not weights.is_file():
+        raise ValueError(f"{weights} 缺少实际最终权重")
+    state = read_resume_state(resume)
+    if state["updates"] != updates:
+        raise ValueError(f"{resume} 的更新数为 {state['updates']}，预期 {updates}")
+    if digest(weights) != completion.get("weights_sha256"):
+        raise ValueError(f"{weights} 的最终更新权重指纹不一致")
+    return manifest
+
+
+def read_native_probabilities(folder, manifest, panel, ids, *, override=None):
+    path = override if override is not None else folder / f"{panel}.json"
+    blob = read_artifact(path)
+    if sha256(blob) != manifest["completion"]["predictions_sha256"].get(panel):
+        raise ValueError(f"{path} 的 SHA-256 与完成记录不一致")
+    return index_probabilities(decode_artifact(blob, manifest["official_source_sha256"]), ids, path)
+
+
+def stress_counts(predictions, indices):
+    hwt, hlt, a1 = predictions[np.asarray(indices, dtype=int)].T
+    return stress_metrics(dict(parents=len(indices), hwt_false_positives=int(np.count_nonzero(hwt != 0)),
+                               hwt_as_hlt=int(np.count_nonzero(hwt == 2)),
+                               official_hlt_correct=int(np.count_nonzero(hlt == 2)),
+                               a1_hlt_correct=int(np.count_nonzero(a1 == 2))))
+
+
+def stress_metrics(counts):
+    n = counts["parents"]
+    return dict(counts, official_hlt_recall=counts["official_hlt_correct"] / n if n else None,
+                a1_hlt_recall=counts["a1_hlt_correct"] / n if n else None)
+
+
+def pooled_a1(by_language):
+    def combine(*scores):
+        return stress_metrics({key: sum(score[key] for score in scores) for key in scores[0]
+                               if not key.endswith("_recall")})
+
+    return {recipe: dict(overall=combine(*(result[recipe]["overall"] for result in by_language)),
+                         by_edit_band={band: combine(*(result[recipe]["by_edit_band"][band] for result in by_language))
+                                       for band in A1_BANDS}) for recipe in ROUTING_WEIGHTS}
+
+
+def evaluate_a1(work, out_root, lang, source_sha, excluded, manifests):
+    records, fingerprint = a1_records(work, lang, excluded, source_sha)
+    if any(run.get("a1_source_sha256") != fingerprint for run in manifests.values()):
+        raise ValueError(f"{lang} 的 A1 来源指纹与运行清单不符")
+    if not records:
+        return None
+    parents = sorted(records)
+    ids = [a1_id(gid) for gid in parents]
+    native_ids = [id_ for id_, _, _ in native_examples(excluded)]
+    positions = {id_: i for i, id_ in enumerate(native_ids)}
+    native, a1 = {}, {}
+    for model, manifest in manifests.items():
+        folder = out_root / lang / model
+        native[model] = read_native_probabilities(folder, manifest, "excluded_train", native_ids)
+        a1[model] = read_native_probabilities(folder, manifest, "a1", ids)
+    native_y = [p.argmax(axis=1) for p in blend_routing(native)]
+    a1_y = [p.argmax(axis=1) for p in blend_routing(a1)]
+    by_band = {band: [i for i, gid in enumerate(parents) if records[gid]["edit_band"] == band] for band in A1_BANDS}
+    result = {}
+    for recipe, official, stress in zip(ROUTING_WEIGHTS, native_y, a1_y, strict=True):
+        joined = np.array([(official[positions[f"{gid}/0"]], official[positions[f"{gid}/2"]], label)
+                           for gid, label in zip(parents, stress, strict=True)])
+        result[recipe] = dict(overall=stress_counts(joined, range(len(parents))),
+                              by_edit_band={band: stress_counts(joined, indices) for band, indices in by_band.items()})
+    return result
+
+
+def evaluate_48h(work, out_root, stage, *, lang_tag_allowed=True, predictions=None):
+    if stage not in ("pt-only", "full"):
+        raise ValueError("评估阶段须为 pt-only 或 full")
+    reject = "REJECT_ABORT_AR" if stage == "pt-only" else "REJECT"
+    results, effects, tables, stress_inputs = {}, {}, {}, {}
+    report = dict(stage=stage, comparison="R-G", recipe_weights=ROUTING_WEIGHTS, by_language=results,
+                  lang_tag_allowed=lang_tag_allowed)
+    policy_checks = dict(lang_tag_allowed=lang_tag_allowed)
+    if not lang_tag_allowed:
+        return dict(report, decision=reject, checks=policy_checks)
+
+    work = Path(work)
+    supplied_root = out_root is not None
+    out_root = Path(out_root) if out_root is not None else work / "48h/lolo"
+    langs = ("pt",) if stage == "pt-only" else LANGUAGES
+    folders = {(lang, model): out_root / lang / model for lang in langs for model in NATIVE_MODELS}
+    predictions = predictions or {}
+    verify_runs = supplied_root or not predictions or any(path.is_symlink() or path.exists() for path in folders.values())
+    try:
+        source_sha, groups = official_train_dev(work)
+        verify_runs = verify_runs or source_sha == OFFICIAL_SOURCE_SHA256
+        report["prediction_source"] = "model_runs" if verify_runs else "explicit_overrides"
+        for lang in langs:
+            _, panels, audit = native_partition(work, source_sha, groups, lang)
+            results[lang] = dict(audit=audit)
+            if verify_runs:
+                manifests = {model: read_native_run(folders[lang, model], audit, model) for model in NATIVE_MODELS}
+                results[lang]["models"] = {model: run["completion"] for model, run in manifests.items()}
+                stress_inputs[lang] = panels["excluded_train"], manifests
+            effects[lang], tables[lang] = {}, {}
+            for panel in NATIVE_PANELS:
+                examples = native_examples(panels[panel])
+                ids = [id_ for id_, _, _ in examples]
+                probs = {}
+                for model in NATIVE_MODELS:
+                    override = predictions.get((lang, model, panel))
+                    if verify_runs:
+                        probs[model] = read_native_probabilities(folders[lang, model], manifests[model], panel, ids,
+                                                                 override=override)
+                    elif override is None:
+                        raise ValueError(f"缺少显式预测 {lang} {model} {panel}")
+                    else:
+                        records = decode_artifact(read_artifact(override), source_sha)
+                        probs[model] = index_probabilities(records, ids, override)
+                results[lang][panel], effects[lang][panel], tables[lang][panel] = routing_panel(examples, probs)
+    except (OSError, ValueError) as exc:
+        if verify_runs:
+            policy_checks["complete_models"] = False
+        return dict(report, decision=reject, checks=policy_checks, error=str(exc))
+    report.update(routing_gate(stage, effects, tables))
+    report["checks"].update(policy_checks)
+    if verify_runs:
+        report["checks"]["complete_models"] = True
+    if stage == "full":
+        report["bootstrap"] = dict(draws=BOOTSTRAP_DRAWS, seed=BOOTSTRAP_SEED, unit="source_cluster",
+                                   paired=True, stratified_by="language")
+    report["a1"] = {}
+    for lang, (excluded, manifests) in stress_inputs.items():
+        try:
+            report["a1"][lang] = evaluate_a1(work, out_root, lang, source_sha, excluded, manifests)
+        except (OSError, ValueError) as exc:
+            report["a1"][lang] = dict(error=str(exc))
+    if stage == "full" and all("G" in report["a1"].get(lang, {}) for lang in langs):
+        report["a1"]["pooled"] = pooled_a1(list(report["a1"].values()))
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -271,12 +569,30 @@ def main():
                               "可用 records 对象同时提供 training_split_sha256 与 augmentation=false。")
     evaluate.add_argument("--predictions", nargs=3, metavar=("LANG", "MODEL", "JSON"), action="append",
                           required=True, help="逐模型指定原始 LOLO 开发概率，模型名为 Q35_lolo、B_lolo、Q4_lolo")
-    for command in (prepare, evaluate):
+    native = sub.add_parser("evaluate-48h", help="计算原生 LOLO 的 R−G 增益及单语、双语准入判定")
+    native.add_argument("--stage", required=True, choices=("pt-only", "full"))
+    native.add_argument("--out-root", type=Path, help="运行目录，默认 <work>/48h/lolo")
+    native.add_argument("--lang-tag-allowed", action=argparse.BooleanOptionalAction, default=True,
+                        help="评估政策是否允许使用官方语种标签，默认允许")
+    native.add_argument("--predictions", nargs=4, metavar=("LANG", "MODEL", "PANEL", "JSON"), action="append",
+                        help="逐语言、模型和切片指定 {id, p} 概率数组。官方评估仍须校验运行目录")
+    for command in (prepare, evaluate, native):
         command.add_argument("--work", type=Path, default=Path("work"))
     args = parser.parse_args()
     try:
         if args.action == "prepare-lolo":
             print(prepare_lolo(args.work, args.holdout_lang))
+            return
+        if args.action == "evaluate-48h":
+            overrides = {}
+            for lang, model, panel, path in args.predictions or ():
+                key = lang, model, panel
+                if lang not in LANGUAGES or model not in NATIVE_MODELS or panel not in NATIVE_PANELS or key in overrides:
+                    raise ValueError(f"显式预测的语种、模型或切片无效或重复：{lang} {model} {panel}")
+                overrides[key] = Path(path)
+            report = evaluate_48h(args.work, args.out_root, args.stage, lang_tag_allowed=args.lang_tag_allowed,
+                                  predictions=overrides or None)
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
             return
         predictions = {}
         for lang, model, path in args.predictions:
