@@ -29,14 +29,17 @@ RUNS = {
     "Q3": "qwen3-B-41-e404cc9697f6",
 }
 PREFIXES = {"A41": "e7558a48160cbab5", "Q35": "985f1499e419040e",
-            "B": "2ad9f536c95142f6", "Q3": "66714e7f643bcb48"}
+            "B": "2ad9f536c95142f6", "Q3": "66714e7f643bcb48", "C41": "fe45992af7d2bc91"}
 RECIPES = {
     "G0": {"A41": .5, "Q35": .25, "B": .25},
     "GS": {"A41": .25, "A73": .25, "Q35": .25, "B": .25},
     "GC": {"C41": .25, "C73": .25, "Q35": .25, "B": .25},
+    "GA": {"A41": .25, "C41": .25, "Q35": .25, "B": .25},
     "R": {"Q35": .5, "B": .5},
     "fallback": dict.fromkeys(("Q35", "Q3", "B"), 1 / 3),
 }
+# 每组最后一个 run 适用挑战者的单模型分数下限。
+CHALLENGER_RUNS = {"GS": ("A73",), "GC": ("C41", "C73"), "GA": ("C41",)}
 DIGEST_FILES = {"config_sha256": "config.json", "dev_sha256": "dev_predictions.json",
                 "format_sha256": "dev_format_predictions.json"}
 LANGUAGES = ("ar", "de", "en", "fr", "pt", "zh")
@@ -245,15 +248,20 @@ def choose_final(comparisons, scores):
     gc = comparisons.get("GC", {}).get("passed", False)
     if gs and gc:
         difference = exact_macro(scores["GC"]["clean"]["confusion"]) - exact_macro(scores["GS"]["clean"]["confusion"])
-        return "GC" if difference >= Fraction(".00035") else "GS"
-    if gs:
-        return "GS"
-    return "GC" if gc else "G0"
+        winner = "GC" if difference >= Fraction(".00035") else "GS"
+    elif gs:
+        winner = "GS"
+    else:
+        winner = "GC" if gc else "G0"
+    if comparisons.get("GA", {}).get("passed", False):
+        if (winner == "G0" or exact_macro(scores["GA"]["clean"]["confusion"])
+                > exact_macro(scores[winner]["clean"]["confusion"])):
+            return "GA"
+    return winner
 
 
 def candidate_gates(name, runs, y):
-    a41 = score_pair(y, runs["A41"].full, runs["A41"].normalized)
-    alias = "A73" if name == "GS" else "C73"
+    alias = CHALLENGER_RUNS[name][-1]
     run = runs[alias]
     scores = score_pair(y, run.full, run.normalized)
     full = exact_macro(scores["full"]["confusion"])
@@ -261,13 +269,17 @@ def candidate_gates(name, runs, y):
     gates = dict(updates=type(run.updates) is int and run.updates == UPDATES,
                  full_floor=full >= Fraction(".980"), format_floor=normalized >= Fraction(".979"))
     report = dict(run=alias, updates=run.updates, **scores)
-    if name == "GS":
+    if name in ("GS", "GA"):
         gates["lgt_floor"] = exact_f1(scores["full"]["confusion"])[1] >= Fraction(".998")
-    else:
+    if name in ("GC", "GA"):
+        a41 = runs["A41"]
         c41 = runs["C41"]
-        first = compare_c41(a41, score_pair(y, c41.full, c41.normalized), c41.updates)
+        c41_scores = scores if name == "GA" else score_pair(y, c41.full, c41.normalized)
+        first = compare_c41(score_pair(y, a41.full, a41.normalized), c41_scores, c41.updates)
         gates["c41"] = first["verdict"] == "C41_PASS"
-        report.update(c41=first, c73_minus_a73=None)
+        report["c41"] = first
+    if name == "GC":
+        report["c73_minus_a73"] = None
         if "A73" in runs:
             a73 = runs["A73"]
             if type(a73.updates) is int and a73.updates == UPDATES:
@@ -284,7 +296,7 @@ def make_spec(members, winner, route_accepted):
     weights = RECIPES[winner]
     route = RECIPES["R"] if route_accepted else RECIPES["G0"]
     routed = winner != "fallback" and route != weights
-    # GC 回退到 G0 时，A41 须先于 Q35 和 B 累加。
+    # 回退到 G0 时，补入缺失的 A41 或沿用配方顺序，保证 A41 先于 Q35 和 B 累加。
     order = [alias for alias in route if routed and alias not in weights] + list(weights)
     by_language = {lang: dict(weights=[route.get(alias, 0.) for alias in order])
                    for lang in ("ru", "es")} if routed else {}
@@ -311,7 +323,7 @@ def judge_final(work, rows, challengers, route_path, output):
     clean = np.array([r["clean"] for r in rows])
     long = long_mask(work, rows)
     langs = np.array([r["target_lang"] for r in rows])
-    required = {"GS": ("A73",), "GC": ("C41", "C73")}
+    required = CHALLENGER_RUNS
     if challengers is None:
         challengers = [name for name, aliases in required.items()
                        if all(dev_artifact(run_folder(work, alias) / "metrics.json").is_file() for alias in aliases)]
@@ -811,7 +823,8 @@ def main(argv=None):
     c41 = commands.add_parser("judge-c41", help="在同一 Dev 面板判定 C73 或 A73")
     c41.add_argument("--output", type=Path, help="同时以原子写入保存判定")
     final = commands.add_parser("judge-final", help="比较固定融合并生成冻结方案")
-    final.add_argument("--challenger", choices=("GS", "GC"), action="append", help="指定挑战者，可重复；默认发现已完成的候选")
+    final.add_argument("--challenger", "--challengers", choices=tuple(CHALLENGER_RUNS), action="append",
+                       help="指定挑战者，可重复；默认发现已完成的候选")
     final.add_argument("--route-decision", type=Path)
     emit = commands.add_parser("emit-scripts", help="写出 H100 和宿舍 GPU 的限时队列")
     for command in commands.choices.values():
@@ -821,7 +834,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "verify-weights":
-            names = args.runs or list(PREFIXES)
+            names = args.runs or ("A41", "Q35", "B", "Q3")
             if args.expect_prefix is not None and len(names) != 1:
                 raise ValueError("--expect-prefix 需要且仅接受一个 run")
             report = verify_command(args.work, names, args.check_prefixes, args.expect_prefix)

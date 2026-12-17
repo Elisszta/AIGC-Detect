@@ -1,9 +1,12 @@
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from fractions import Fraction
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -74,6 +77,37 @@ class C41Tests(unittest.TestCase):
         self.assertEqual(result["next_run"], "A73")
 
 
+class GAAdmissionTests(unittest.TestCase):
+    def test_c41_admission_gates(self):
+        y = np.repeat(np.arange(3), 1000)
+        perfect = np.eye(3)[y]
+        baseline = perfect.copy()
+        baseline[-100:] = [1., 0., 0.]
+        low_macro = perfect.copy()
+        low_macro[-70:] = [1., 0., 0.]
+        low_lgt = perfect.copy()
+        low_lgt[1000:1004] = [1., 0., 0.]
+
+        cases = (
+            ("pass", baseline, perfect, perfect, 5761, set()),
+            ("wrong updates", baseline, perfect, perfect, 5760, {"updates", "c41"}),
+            ("float updates", baseline, perfect, perfect, 5761., {"updates", "c41"}),
+            ("C41_FAIL", perfect, perfect, perfect, 5761, {"c41"}),
+            ("low full", baseline, low_macro, perfect, 5761, {"full_floor"}),
+            ("low format", baseline, perfect, low_macro, 5761, {"format_floor"}),
+            ("low LGT", baseline, low_lgt, perfect, 5761, {"lgt_floor"}),
+        )
+        for case, a41, full, normalized, updates, failed in cases:
+            with self.subTest(case=case):
+                runs = dict(A41=queue.ScoredRun({}, a41, a41, 5761),
+                            C41=queue.ScoredRun({}, full, normalized, updates))
+                report = queue.candidate_gates("GA", runs, y)
+                self.assertEqual(report["run"], "C41")
+                self.assertEqual(report["passed"], not failed)
+                self.assertEqual({name for name, passed in report["gates"].items() if not passed}, failed)
+                self.assertEqual(report["c41"]["verdict"], "C41_FAIL" if "c41" in failed else "C41_PASS")
+
+
 class FinalGateTests(unittest.TestCase):
     def test_all_ten_gates_and_single_language(self):
         f = Fraction
@@ -108,6 +142,27 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(queue.choose_final({"GS": {"passed": False}, "GC": {"passed": False}}, {}), "G0")
         self.assertEqual(queue.choose_final({"GC": {"passed": True}}, {}), "GC")
 
+    def test_ga_competes_with_the_existing_winner_on_exact_clean_f1(self):
+        cases = (
+            ((), dict(GA=0), "G0"),
+            (("GA",), dict(GA=0), "GA"),
+            (("GS",), dict(GS=1, GA=0), "GS"),
+            (("GS", "GA"), dict(GS=1, GA=0), "GA"),
+            (("GC", "GA"), dict(GC=0, GA=1), "GC"),
+            (("GC", "GA"), dict(GC=1, GA=0), "GA"),
+            (("GC", "GA"), dict(GC=0, GA=0), "GC"),
+            (("GS", "GC", "GA"), dict(GS=0, GC=0, GA=0), "GS"),
+            (("GS", "GC", "GA"), dict(GS=1, GC=0, GA=1), "GS"),
+            (("GS", "GC", "GA"), dict(GS=2, GC=0, GA=0), "GC"),
+            (("GS", "GC", "GA"), dict(GS=2, GC=1, GA=0), "GA"),
+        )
+        for passing, errors_by_name, expected in cases:
+            with self.subTest(passing=passing, errors=errors_by_name):
+                comparisons = {name: dict(passed=name in passing) for name in ("GA", "GC", "GS")}
+                details = {name: dict(clean=score([[1000 - errors, 0, errors], [0, 1000, 0], [0, 0, 1000]]))
+                           for name, errors in errors_by_name.items()}
+                self.assertEqual(queue.choose_final(comparisons, details), expected)
+
     def test_bootstrap_uses_paired_clusters_and_strict_positive_delta(self):
         rows = [{"source_cluster_id": f"c{i // 3}", "label": i % 3} for i in range(12)]
         truth = np.eye(3)[np.arange(12) % 3]
@@ -131,7 +186,7 @@ class SpecTests(unittest.TestCase):
         a41, other = correct.copy(), correct.copy()
         a41[bad] = [1., 0., 0.]
         other[bad] = [.45, 0., .55]
-        probs = dict(A41=a41, A73=correct, Q35=other, Q3=correct, B=other)
+        probs = dict(A41=a41, A73=correct, C41=correct, Q35=other, Q3=correct, B=other)
         runs = {alias: queue.ScoredRun(dict(run=f"runs/{name}", weights_sha256="1" * 64,
                                            config_sha256="2" * 64, dev_sha256="3" * 64),
                                      probs[alias], probs[alias], 5761)
@@ -176,7 +231,31 @@ class SpecTests(unittest.TestCase):
                 self.assertEqual(fallback["bias"], [0.] * 3)
                 self.assertEqual(fallback["routing"]["routes"], {})
 
-    def test_validate_routing_for_all_six_winner_and_lolo_combinations(self):
+    def test_judge_final_selects_ga_when_only_c41_is_available(self):
+        rows, runs = self.synthetic_runs()
+        del runs["A73"]
+        for flags in ([], ["--challenger", "GA"], ["--challengers", "GA"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                write(queue.run_folder(work, "C41") / "metrics.json", {})
+                stdout = StringIO()
+                with patch.object(queue, "load_panel", return_value=rows), \
+                        patch.object(queue, "long_mask", return_value=np.ones(len(rows), dtype=bool)), \
+                        patch.object(queue, "load_run", side_effect=lambda work, alias, rows: runs[alias]), \
+                        redirect_stdout(stdout):
+                    queue.main(["judge-final", "--work", directory, *flags])
+                result = read(work / "48h/decision.json")
+                self.assertEqual(json.loads(stdout.getvalue()), result)
+                self.assertEqual(result["selected"], "GA")
+                self.assertEqual(result["comparisons"].keys(), {"GA"})
+                self.assertTrue(result["comparisons"]["GA"]["passed"])
+                self.assertTrue(all(result["comparisons"]["GA"]["gates"].values()))
+                self.assertTrue(result["comparisons"]["GA"]["admission"]["passed"])
+                final = read(work / "48h/final_spec.json")
+                self.assertEqual([member["run"] for member in final["members"]],
+                                 [runs[alias].member["run"] for alias in ("A41", "C41", "Q35", "B")])
+
+    def test_validate_routing_for_all_winner_and_lolo_combinations(self):
         members = {alias: {"run": alias} for alias in queue.RUNS}
         cases = (
             ("G0", False, "A41 Q35 B", [.5, .25, .25], None),
@@ -185,6 +264,8 @@ class SpecTests(unittest.TestCase):
             ("GS", True, "A41 A73 Q35 B", [.25] * 4, [0., 0., .5, .5]),
             ("GC", False, "A41 C41 C73 Q35 B", [0.] + [.25] * 4, [.5, 0., 0., .25, .25]),
             ("GC", True, "C41 C73 Q35 B", [.25] * 4, [0., 0., .5, .5]),
+            ("GA", False, "A41 C41 Q35 B", [.25] * 4, [.5, 0., .25, .25]),
+            ("GA", True, "A41 C41 Q35 B", [.25] * 4, [0., 0., .5, .5]),
         )
         for winner, accepted, order, weights, route in cases:
             with self.subTest(winner=winner, lolo_accepted=accepted):
@@ -211,6 +292,21 @@ class SpecTests(unittest.TestCase):
         self.assertEqual(gc.tobytes(), g0.tobytes())
         np.testing.assert_array_equal(gc.argmax(axis=1), [0, 0])
 
+    def test_ga_ru_es_routes_are_bit_identical_to_standalone_g0_and_r(self):
+        members = {alias: {"run": alias} for alias in queue.RUNS}
+        rows = [dict(text=lang, lang=lang) for lang in ("ru", "es")]
+        probabilities = dict(A41=[.18, .10, .72], C41=[0., 1., 0.], Q35=[.56, .10, .34], B=[.88, .10, .02])
+
+        def predict(path, batch, device, *, single):
+            return np.array([probabilities[path.name]] * len(batch))
+
+        with patch("track1.ensemble.predict_rows", side_effect=predict):
+            for accepted, recipe in ((False, "G0"), (True, "R")):
+                with self.subTest(route_accepted=accepted):
+                    reference = predict_ensemble(Path("work"), queue.make_spec(members, recipe, accepted), rows, "cpu")
+                    actual = predict_ensemble(Path("work"), queue.make_spec(members, "GA", accepted), rows, "cpu")
+                    self.assertEqual(actual.tobytes(), reference.tobytes())
+
     def test_verified_fallback_is_available_when_a41_cannot_be_loaded(self):
         rows, runs = self.synthetic_runs()
         del runs["A41"]
@@ -225,6 +321,29 @@ class SpecTests(unittest.TestCase):
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_verify_weights_cli_checks_the_c41_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            folder = queue.run_folder(work, "C41")
+            config = {"split": queue.V1_SPLIT_SHA256}
+            write(folder / "config.json", config)
+            for key in ("dev_sha256", "format_sha256"):
+                write(folder / queue.DIGEST_FILES[key], [{"id": "example", "p": [1, 0, 0]}])
+            hashes = {key: digest(folder / name) for key, name in queue.DIGEST_FILES.items()}
+            hashes["weights_sha256"] = "fe45992af7d2bc91" + "0" * 48
+            write(folder / "metrics.json", hashes)
+            args = ["verify-weights", "C41", "--check-prefixes", "--work", directory]
+            stdout = StringIO()
+            with patch("track1.runs.verify_weights") as verify, redirect_stdout(stdout):
+                queue.main(args)
+                self.assertEqual(json.loads(stdout.getvalue()), dict(verdict="PASS", runs=[dict(run=folder.name, **hashes)]))
+                verify.assert_called_once_with(folder / "best.pt", config, hashes["weights_sha256"])
+                write(folder / "metrics.json", dict(hashes, weights_sha256="0" * 64))
+                with patch("sys.stderr", new_callable=StringIO) as stderr, self.assertRaises(SystemExit):
+                    queue.main(args)
+                self.assertIn("fe45992af7d2bc91", stderr.getvalue())
+                self.assertEqual(verify.call_count, 1)
+
     def test_weight_and_three_dev_artifact_hashes_are_required(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
