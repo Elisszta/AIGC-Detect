@@ -1,6 +1,6 @@
 # AIGCTrustDetect Track 1 campaign ledger
 
-**2026-12-12, Asia/Shanghai.** Q4 is the best verified Dev single model at **0.98454 Macro-F1**. The fixed **Q4+Q35+B** blend reaches **0.98628 Dev** and **0.98541** after format normalization. **Q35+B** leads the translated Russian/Spanish design panel at **0.88394**. Official results are pending and the locked blind partition remains sealed. [Keyed 17-system replay](../work/wave5_replay_summary.json)
+**2026-12-18, Asia/Shanghai.** Model selection is **CLOSED** and the frozen primary ensemble **`GA` (`0.25 A41 + 0.25 C41 + 0.25 Q35 + 0.25 B`, unit temperatures, zero class bias, `--eval-batch 1`, `ru/es` fallback `G0`)** completed its **single formal independent blind evaluation** at **0.98801 Macro-F1** (95% cluster CI **[0.98506, 0.99079]**, 69/5,757 errors, **1.00000 LGT F1**, **0.98784** format-normalized with 3 flips, **+0.1914 pp** over best single `C41`), passing offline mock contract replay (`PASS`). Native zero-shot Portuguese LOLO (**7,791** excluded-train + **972** Dev native docs) decisively rejected the Q4-bypass route (`R - G = −2.2601 pp`, 95% CI **[−2.6247, −1.8953] pp**, `P(R>G) = 0.00000`), aborting Arabic LOLO and preventing severe unseen-language degradation. The H100 VM and 250 GB `pd-ssd` were deleted after dual-backup SHA-256 verification (`$0.00/day` ongoing storage). Official `testp1.json` remains unreleased as of 2026-12-18 11:58 CST. [Freeze lock](../work/freeze.json) · [Formal blind report](../work/blind.json) · [Mock replay](../work/48h/mock_replay_report.json)
 
 ## Data and split
 
@@ -44,6 +44,9 @@ The independent audit applied macOS NaturalLanguage to head, middle, and tail te
 | `f58bc6a` | Production `lexical-context` (`track1/context_stack.py`: train-only 3-fold cluster OOF stack of LR C=64, calibrated LinearSVC, and 253-feature burstiness/positional-drift HGBDT with 62-dim context meta-learner) |
 | `9e0a738393634328be00afc1628d3c028d456f8e` | Language-aware routing, audited fold evaluation, and keyed panel replay. |
 | `e6bda73` | Evaluation-probability reuse, batched inference, and same-parent A1 slot substitution. |
+| `0416a71` | Native LOLO routing harness (`research/lolo_routing.py`), H100 Q4 benchmark (`research/benchmark_h100_q4.py`), and cascade simulator (`research/cascade_sim.py`). |
+| `a9112b0` | Native LOLO runner (`research/fit_native_lolo.py`), 48h queue & 10-gate final judge (`research/h100_48h_queue.py`), audited after two independent read-only Codex reviews (173 tests + CPU smoke PASS). |
+| `41da9a6` | Pre-blind protocol revision registering `GA` (`0.25 A41 + 0.25 C41 + 0.25 Q35 + 0.25 B`, `ru/es` fallback `G0`) with bit-exact routing parity tests (independently audited PASS; 24/24 queue tests PASS). |
 
 - **`check-gpu` PASS** on WSL2, **NVIDIA GeForce RTX 3080 Ti**, 12.0 GiB, CUDA 12.8. The real Qwen3.5-4B-Base NF4/LoRA check ran three optimization steps and resumed from a saved checkpoint. Resume peak **4.90 GiB**, total check runtime **16.4 s**, including base model load. The check used four windows of up to 96 tokens. The raw record is `gpu:~/AIGC-Detect/work/run_live.log`, lines 170–187. [GPU check scope and estimates](/tmp/mac-blend-strategy.md) · [Run instructions](../README.md)
 - **Offline SHA-256 cached pretrained backbones on `gpu`** (`HF_HUB_OFFLINE=1`): `Qwen/Qwen3.5-4B-Base` (`1001bb4d`), `FacebookAI/xlm-roberta-base` (`e73636d4`), `FacebookAI/xlm-roberta-large` (`c23d21b0`), `BAAI/bge-m3` (`5617a9f6`), `microsoft/mdeberta-v3-base` (`a0484667`), and `Qwen/Qwen3-4B-Base` (`906bfd4b`).
@@ -164,6 +167,44 @@ The separate Wave 5 Dev-only OOF sweep scores **0.98662** for Q4+Q35+Qwen3-4B+B 
 - **Translation.** The campaign decision excludes the rejected NLLB-200 pilot from training. The December 12 audit records the reported **~40% QC failure** with wrong-script and empty outputs. An itemized primary QC tally is pending. Translationese can affect both class cues and route rankings in the translated panel. Prioritize native Portuguese (`pt`) and Arabic (`ar`) leave-one-language-out checks with the held-out language excluded from model fitting and calibration and with zero translated inputs. [NLLB pilot audit][nllb-review] · [Native-control plan](ASTRA_WINNING_PLAN.md)
 - **Engineering.** Commit `9e0a738` delivered routing, audited folds and keyed replay. The pending update at that milestone landed in `e6bda73` on Dec 12 at 11:53 CST. It records **17,271 → 7,430** Dev document evaluations per one-epoch run (**−57%** before batching), including rescoring only the 1,673 documents changed by normalization. It adds `--eval-batch` and same-parent A1 replacement via `--aug-mode substitute`. The audit covers saved prediction parity on tiny models and update-boundary resume. Production GPU wall-clock speedup is pending. [Engineering verification log][speed-audit]
 - **Backbone policy.** Per the Dec 12 user instruction, maximize the existing backbones only. Do not introduce new base LLM families.
+
+## December 14–17 final selection, native LOLO, freeze, and formal blind evaluation
+
+### Cosine-warmup Q4 (`C41`) and strict OOF weight audit (`GA`)
+
+- **`C41` (`qwen4-35b-fp8-B-41-74d802d599d5`)** trained one A0 epoch on H100 Spot (`5,761` updates, `22,895.32 s = 6.36 h`, peak allocated `45.51 GiB`, weights SHA-256 `fe45992af7d2bc9172a8cc5df4b8471f2da916f8059e0589aea6045bda2dfaf5`) with **6% warmup + cosine LR schedule** (matching `A41` on seed 41, 1,536 contiguous tokens, LoRA rank 16, multiscale edit head).
+- `C41` improved single-model Full Dev from **0.98454 → 0.98576** (`+0.122 pp`, 89 → 82 errors, `HLT→HWT` 73 → 58, `light_hlt` misses 56 → 47, `LGT F1 = 0.99948`) and Format-Normalized Dev from **0.98315 → 0.98541** (`+0.226 pp`, 8 → 4 flips, matching the prior 3-model ensemble `G0`).
+- **Real-GPU FP8 parity finding**: H100 preflight (`work/48h/preflight_eval_batch.json`) showed `eval_batch=4/8` caused `0.122–0.226` max probability drift and label flips under FP8 Qwen4, whereas resident `eval_batch=1` ran at `5.92 docs/s` with `0.0` drift. All subsequent evaluations, freeze lock, and official inference enforce **`--eval-batch 1`**.
+- **Dual-seed ROI & strict 5-fold / 10-fold grouped-cluster OOF weight audit** (`gpt-6.3-astra xhigh`, 1,883 full / 1,867 clean audited clusters, 20,000 paired bootstrap draws):
+  - Equal-weight cross-schedule four-model blend **`GA = 0.25 A41 + 0.25 C41 + 0.25 Q35 + 0.25 B`** (zero bias, unit temperatures, `$0` extra training) reached **0.98732 Full Dev** (73 errors, **+0.104 pp** / 6 net errors fixed over `G0`), **0.98719 Clean Dev** (`96.94%` positive bootstrap draws vs `G0`), **0.98662 Format-Norm** (4 flips, `98.28%` positive draws, 95% CI `[+0.00005, +0.24418] pp`), **0.98049 Long** (`Δ = 0.00000 pp`), passing **10/10 official promotion gates**.
+  - Every learned weighting method (5-fold/10-fold OOF cross-entropy, L2-regularized CE, Brier, exhaustive 0.05-step Macro-F1 grid, nested selection, and per-model temperature scaling) underperformed fixed equal `GA` out-of-fold (75–84 OOF errors vs `GA`'s 73; exhaustive 5-model grid exhibited `+0.122 pp` selection optimism, collapsing from 71 in-sample to 78 OOF errors). Second-seed `C73` was skipped (64% of single-Q4 ensemble errors mathematically uncorrectable at 25% weight; `$8` + 6.3h H100 saved).
+
+### Native zero-shot Portuguese LOLO (`REJECT_ABORT_AR`)
+
+All three models trained strictly from scratch on **12,737** non-Portuguese source groups (**38,211** docs, excluding all Portuguese clusters and 28 suspicious `ru/es/unknown` clusters; `0` overlap with holdout/dev/blind; final-update `resume.pt` weights; zero translated inputs).
+
+| System (native zero-shot `pt`, never seen in training) | Excluded train (`n=7,791`, 2,581 clusters) | Native Dev (`n=972`, 324 clusters) | A1 unseen-polisher (`n=32`) HLT recall |
+| --- | ---: | ---: | ---: |
+| `Q4` (`Qwen4-35B-A3B-FP8`, 4,777 updates) | **0.97984** (157 errs, 117 HWT→HLT / 39 HLT→HWT) | 0.97738 (22 errs) | 2/32 (6.25%) |
+| `Q35` (`Qwen3.5-4B-Base`, 4,777 updates) | 0.96813 (248 errs, 207 / 39) | **0.98047** (19 errs) | 9/32 (28.12%) |
+| `B` (`BGE-M3`, 9,554 updates) | 0.93300 (519 errs, 449 / 48) | 0.94224 (56 errs) | 10/32 (31.25%) |
+| Candidate bypass route `R = 0.50 Q35 + 0.50 B` | 0.95403 (357 errs) | 0.96910 (30 errs) | — |
+| Reference blend `G = 0.50 Q4 + 0.25 Q35 + 0.25 B` | **0.97663** (182 errs) | **0.97944** (20 errs) | — |
+| **Gate `Δ = R − G` (20,000 paired cluster draws)** | **−2.2601 pp** (`95% CI [−2.6247, −1.8953]`, `P(R>G)=0.00000`) | **−1.0341 pp** (`95% CI [−1.9683, −0.1042]`, `P(R>G)=0.01295`) | — |
+
+- **Verdict: `REJECT_ABORT_AR`.** Native unseen-language evaluation proved the earlier translated `ru/es` proxy ranking was inverted by MT translationese (`BGE-M3` dropped `−4.68 pp` vs `Q4` on 7,791 native unseen texts due to 449 `HWT→HLT` false positives). All three Arabic LOLO runs were immediately aborted (`$0` spent), and `ru/es` routing stays on **`G0` (`0.50 A41 + 0.25 Q35 + 0.25 B`)** while global/known/missing-tag documents use **`GA`**. [Q4 pt manifest](../work/48h/lolo/pt/Q4/manifest.json) · [Q35 pt manifest](../work/48h/lolo/pt/Q35/manifest.json) · [BGE pt manifest](../work/48h/lolo/pt/B/manifest.json)
+
+### Freeze lock, single formal blind evaluation, and offline mock replay (`2026-12-17`)
+
+- **Frozen package (`work/freeze.json`)**: Commit `41da9a6a4991ba2c92fd7befd707b8db923e520d`, `ensemble_sha256 = f9f8a6078f3b4b517c1c05d7f14469e7dd9df8df20aeb83e2d65d249a21ff7aa`, `inference_sha256 = 01ada8abb08551c5484fa2306d73af524cd1ba2d60d93d09a55f4aefe39671ad`, `eval_batch = 1`, zero bias, unit temperatures, `refit = false`. All four member `best.pt` weights verified against recorded SHA-256 hashes and backed up to local Mac + Always-Free GCS (`gs://aigc-track1-f18945d2`, `189.91 MiB`).
+- **Single formal independent blind evaluation (`work/blind.json`, 5,757 never-seen blind docs)**:
+  - **Full Blind Macro-F1**: **0.98801** (95% cluster CI **[0.98506, 0.99079]**, 69 errors: `23 HWT→HLT`, `46 HLT→HWT`, `0 HLT→LGT`; **`+0.070 pp` higher than Dev**).
+  - **Class F1**: `HWT = 0.98213`, **`LGT = 1.00000` (`1,919 / 1,919` zero errors)**, `HLT = 0.98191` (`97.60%` recall).
+  - **Format-Normalized Blind (full re-inference)**: **0.98784** (only **3 flips** in 5,757 docs, `0.052%` flip rate).
+  - **Paired Gain vs Best Single (`C41`) on Blind**: **+0.1914 pp** (95% cluster CI **[−0.0173, +0.4006] pp**).
+  - **Per-language Blind Macro-F1**: `pt 0.99177` (8 errs), `fr 0.99164` (8), `ar 0.98858` (11), `zh 0.98854` (11), `en 0.98722` (12), `de 0.98015` (19), `ru` (3) & `unknown` (6) `1.00000`.
+  - **Blind Slices**: Short `0.98948`, Long (`≥3,108` chars) `0.98413`, Light HLT (`n=456`) recall **`92.76%`**, Heavy HLT (`n=462`) recall **`98.05%`**.
+- **Offline mock contract replay (`work/48h/mock_replay_report.json`)**: **`PASS`** — verified forward/reversed order exact match, singleton `ru` exact match, missing-tag and unknown-tag fallback, and valid integer labels `0–2`. [Freeze lock](../work/freeze.json) · [Formal blind report](../work/blind.json) · [Mock replay](../work/48h/mock_replay_report.json)
 
 [q4-config]: ../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/config.json
 [q4-runtime]: ../work/runs/qwen4-35b-fp8-B-41-ea955c2f495d/runtime.json
@@ -341,7 +382,7 @@ On this population, linear → lexical-style raises HLT recall **0.81000 → 0.9
 
 ## Official schedule and platform
 
-Status from the **2026-12-09 official check** (latest repo commit `6eefc48202`, Second CFP wording update only; releases remain `['task1-training-v1']`). The team registration form was submitted per the local record. Organizer-side eligibility and any platform account binding are pending. Both test files remain unpublished. The platform and results entry URL, daily and total attempts, effective-submission selection, packaging rules and official scoring script are unpublished. Codabench is under consideration. Under the proposed scoring protocol, Phase 1 returns diagnostic Macro-F1, Phase 2 scores stay hidden until close, and only Phase 2 counts for the final rank. The proposed `prediction.json` is a UTF-8 array of unchanged IDs and integer labels. [Official check](/tmp/codex-official-check.md) · [Official evaluation](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1#evaluation)
+Status from the **2026-12-18 11:58 CST official check** (latest repo commit `afb738e7`, Dec 12 program committee update only; GitHub Releases remain `['task1-training-v1']`). The team registration form was submitted per the local record. Organizer-side eligibility and any platform account binding are pending. Both `testp1.json` and `testp2.json` remain unpublished on `shared-tasks/track1.html`. The platform and results entry URL, daily and total attempts, effective-submission selection, packaging rules and official scoring script are unpublished. Codabench is under consideration. Under the proposed scoring protocol, Phase 1 returns diagnostic Macro-F1, Phase 2 scores stay hidden until close, and only Phase 2 counts for the final rank. The proposed `prediction.json` is a UTF-8 array of unchanged IDs and integer labels. [Official check](/tmp/codex-official-check.md) · [Official evaluation](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1#evaluation)
 
 | Event | Official window or deadline | Beijing time and status |
 | --- | --- | --- |
@@ -358,18 +399,18 @@ OpenReview paper submission is open under **Shared Task Track → Task 1: Multil
 
 | Item | USD | Accounting basis |
 | --- | ---: | --- |
-| Cumulative eligible spend | **Pending reconciliation** | The H100 Spot run incurred cloud usage. The Dec 12 request contains truncated currency amounts, and the available run and instance records establish usage rather than billed amounts. |
+| Cumulative eligible spend (estimated) | **~$41.00** (pending final GCP billing export) | Wave 5 H100 Spot (~$14.40) + Dec 13–14 `C41` & `Q4 pt LOLO` (~$16.10) + 6 days `250 GB pd-ssd` (~$8.50) + Dec 17 freeze/blind H100 (~$2.30). Zero ongoing daily charges since 2026-12-17 18:46 CST. |
 | Pre-credit campaign cap | **$200.00** | GPU rental, cloud host/storage/transfer and paid API usage combined |
-| Applied credits / out of pocket | **Pending reconciliation** | Requires the itemized billing record. |
-| Remaining headroom | **Pending reconciliation** | $200.00 cap less verified pre-credit spend. |
+| Applied credits / out of pocket | **Pending reconciliation** | Requires the itemized billing export at campaign end. |
+| Remaining headroom (estimated) | **~$159.00** | Reserved strictly for Phase 1 and Phase 2 inference. |
 
-The GCP stop record shows **`aigc-h100-spot` TERMINATED** at **2026-12-12 01:55:49 CST**. The Q4 runtime artifact records 6.45 hours of run time. Billing reconciliation requires the gross usage export, including compute, storage and transfer, and the applied-credit amounts. [GCP stop record][spot-stop] · [Q4 runtime][q4-runtime] · [Project budget cap](../TRACK1_GOAL.md)
+On **2026-12-17 18:46 CST**, after verifying SHA-256 integrity of all four frozen weights and blind artifacts on both local Mac and Always-Free GCS (`gs://aigc-track1-f18945d2`, `189.91 MiB` under the 5 GB `us-central1` free tier = `$0.00/mo`), **`aigc-h100-spot` and its 250 GB `pd-ssd` were deleted completely** (`0` project instances, `0` project disks, `0` snapshots, `0` static IPs). Final billing reconciliation will use the gross usage export at campaign close. [Project budget cap](../TRACK1_GOAL.md)
 
 ## Final acceptance and delivery slots
 
 | Deliverable | Current status and trigger | Evidence to fill |
 | --- | --- | --- |
-| Frozen blind evaluation | **Pending final dev selection.** Manifest is locked and the near-duplicate audit covered train/dev only. Freeze preprocessor, layout, calibration and members, and confirm source-cluster integrity before the one-time evaluation. | `work/freeze.json`, `work/blind.json`, timestamp, commit and lock hashes, constituent weight/config and calibration hashes, trained data scope, prediction hash, Macro-F1 and cluster CI, comparison to best single, and per-language/length/light-heavy/format diagnostics. Record any later full-train refit's planned hyperparameters, data scope, and weight hashes separately. |
+| Frozen blind evaluation | **COMPLETE (2026-12-17).** Selection permanently closed; `GA` frozen (`work/freeze.json`, `41da9a6`) and evaluated once on 5,757 blind docs (`work/blind.json`: **0.98801 Macro-F1**, **1.00000 LGT F1**, **0.98784** format-norm, **+0.1914 pp** vs best single `C41`). | Complete in `work/freeze.json`, `work/blind.json`, `work/48h/final_spec.json`, `work/48h/mock_replay_report.json` (`PASS`), and GCS `gs://aigc-track1-f18945d2`. |
 | Phase 1 prediction and receipt | **Awaiting test release and platform.** Existing mock output is the format replay reference. | Test URL, filename, size/rows and SHA-256, frozen model ID/hash, command, output path and SHA-256, ID/row/order/label validation, timestamp and time zone, platform submission ID and receipt, scoreboard-valid status and feedback score. |
 | Phase 2 final prediction and receipt | **Awaiting test release and platform.** Confirm scoring and effective-submission rules at opening. | Same file and model provenance, exact final submitted archive hash, submission time/ID, platform receipt, valid/effective flag and organizer confirmation. |
 | Official leaderboard and awards | **Awaiting publication.** Campaign goal is first place on Phase 2 Macro-F1. | Official URL or snapshot, publication time, Phase 2 score, rank, ranked team count, leader score, gap to leader, and award evidence if applicable. |
