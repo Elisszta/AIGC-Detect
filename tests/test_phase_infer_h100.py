@@ -329,7 +329,8 @@ fi
         for member in lock["members"]:
             self.assertIn(f'{member["weights_sha256"]}  work/{member["run"]}/best.pt', runner)
             self.assertIn(member["model_revision"], runner)
-        stages = ["git checkout --detach", "sha256sum -c - <<'WEIGHTS'", "preflight-freeze --work work --check-runtime",
+        stages = ["tar -xzf ../source.tar.gz", 'chown -R "$(id -u):$(id -g)" .git research',
+                  "git checkout --detach", "sha256sum -c - <<'WEIGHTS'", "preflight-freeze --work work --check-runtime",
                   "snapshot_download(repo_id=model, revision=revision", "load_finegrained_fp8_kernel()",
                   "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1", "for order in forward reverse",
                   'read("../reverse.pred.json")[::-1]', 'predict --work work --eval-batch 1 --input ../test.json',

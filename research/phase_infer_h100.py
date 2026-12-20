@@ -369,6 +369,7 @@ if [[ -n $source_uri ]]; then
     fetch "$source_uri" ../source.tar.gz
     echo "$source_sha  ../source.tar.gz" | sha256sum -c -
     tar -xzf ../source.tar.gz
+    chown -R "$(id -u):$(id -g)" .git research
 else
     git init -q
     git fetch -q --no-tags --depth=1 "$origin" "$git_head"
