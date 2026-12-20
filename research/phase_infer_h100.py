@@ -238,14 +238,46 @@ VM_SCRIPT = r"""#!/usr/bin/env bash
 set -Eeuo pipefail
 trap 'shutdown_now "$?"' EXIT
 shutdown_now() {
-    trap - EXIT
-    echo "H100 EXIT $1" || true
+    local status=$1
+    trap - EXIT ERR
+    if (( ${log_active:-0} )); then
+        echo "H100 EXIT $status" >>"$run_log" 2>/dev/null || true
+        exec 1>&3 2>&4 3>&- 4>&- || true
+        log_active=0
+        cat "$run_log" || true
+    else
+        (echo "H100 EXIT $status") || true
+    fi
+    if [[ -n ${run_log:-} && -f $run_log ]]; then
+        if [[ ${upload:-} == gs://* ]]; then
+            if command -v timeout >/dev/null; then
+                timeout --kill-after=5s 30s gcloud storage cp "$run_log" "${upload%/}/run.log" || true
+            else
+                /usr/bin/python3 -I -c 'import subprocess, sys; subprocess.run(sys.argv[1:], timeout=30, check=True)' \
+                    gcloud storage cp "$run_log" "${upload%/}/run.log" || true
+            fi
+        fi
+        if (( status != 0 )) && [[ -c /dev/ttyS0 ]]; then
+            tail -n 80 "$run_log" | write_serial tee /dev/ttyS0 >/dev/null || true
+        fi
+    fi
     sync && sleep 3 && sudo -n systemctl poweroff || sudo -n poweroff || exit 1
-    exit "$1"
+    exit "$status"
 }
+write_serial() {
+    if command -v timeout >/dev/null; then
+        sudo -n timeout --kill-after=5s 10s "$@"
+    else
+        sudo -n /usr/bin/python3 -I -c 'import subprocess, sys; subprocess.run(sys.argv[1:], timeout=10, check=True)' "$@"
+    fi
+}
+run_log= log_active=0
+trap 'echo "ERR status=$? line=$LINENO" >&2' ERR
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
+export HOME="${HOME:-/root}"
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 
 # 仅在专用 H100 上运行。手动运行时从仓库根目录启动，--no-poweroff 只检查参数。
 # 上传到 GCS 需要对象创建权限。使用签名 PUT 时传预测 URL，另设 RECEIPT_PUT_URL。
@@ -279,7 +311,48 @@ export PYTHONUNBUFFERED=1
 unset PYTHONPATH HF_HUB_OFFLINE TRANSFORMERS_OFFLINE
 origin=$PWD
 job=$(mktemp -d /var/tmp/phase-infer.XXXXXXXX)
+run_log="$job/run.log"
+: > "$run_log"
+exec 3>&1 4>&2 >>"$run_log" 2>&1
+log_active=1
+
 echo "$phase 运行目录 $job"
+date -u '+%Y-%m-%dT%H:%M:%SZ'
+uname -a
+df -h
+command -v gcloud python3 uv nvidia-smi || true
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+
+available_kib=$(df -Pk /var/tmp | awk 'NR == 2 {print $4}')
+nvme_device=/dev/disk/by-id/google-local-nvme-ssd-0
+if (( available_kib < 120 * 1024 * 1024 )) && [[ -b $nvme_device ]]; then
+    nvme_mount=
+    if command -v findmnt >/dev/null; then
+        nvme_mount=$(findmnt -rn -o TARGET --first-only --source "$nvme_device" || true)
+    fi
+    if [[ -n $nvme_mount ]]; then
+        # findmnt 的原始输出会对空格等字符使用十六进制转义。
+        printf -v nvme_mount '%b' "$nvme_mount"
+    else
+        nvme_mount=/mnt/nvme
+        sudo -n mkdir -p "$nvme_mount"
+        sudo -n blkid -p "$nvme_device" >/dev/null || {
+            probe_status=$?
+            # blkid 状态 2 表示未识别到文件系统或其他签名。
+            (( probe_status == 2 )) || exit "$probe_status"
+            sudo -n mkfs.ext4 -F "$nvme_device"
+        }
+        sudo -n mount "$nvme_device" "$nvme_mount"
+    fi
+    nvme_cache="$nvme_mount/phase-cache"
+    sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" "$nvme_cache"
+    export HF_HOME="$nvme_cache/hf" UV_CACHE_DIR="$nvme_cache/uv" TMPDIR="$nvme_cache/tmp"
+else
+    export HF_HOME="$job/hf_cache" UV_CACHE_DIR="$job/uv_cache" TMPDIR="$job/tmp"
+fi
+mkdir -p "$HF_HOME" "$UV_CACHE_DIR" "$TMPDIR"
+df -h
+
 mkdir "$job/repo" "$job/results"
 cd "$job/repo"
 fetch() {
@@ -321,6 +394,7 @@ fi
 uv venv --python 3.11 "$job/env"
 export PATH="$job/env/bin:$PATH"
 uv pip install --python "$job/env/bin/python" --index "https://download.pytorch.org/whl/$cuda_index" \
+    --index-strategy unsafe-best-match \
     "torch==$torch_version" 'transformers>=5.27' flash-linear-attention peft accelerate bitsandbytes \
     kernels scipy scikit-learn joblib sentencepiece protobuf
 python -c 'from research.phase_infer_h100 import unpack_members; import sys; unpack_members(sys.argv[1:])' \
@@ -394,13 +468,6 @@ esac
     echo '=== PHASE_RECEIPT_END ==='
 } > ../receipt.log
 cat ../receipt.log
-write_serial() {
-    if command -v timeout >/dev/null; then
-        sudo -n timeout --kill-after=5s 10s "$@"
-    else
-        sudo -n /usr/bin/python3 -I -c 'import subprocess, sys; subprocess.run(sys.argv[1:], timeout=10, check=True)' "$@"
-    fi
-}
 if [[ -c /dev/ttyS0 ]]; then
     write_serial tee /dev/ttyS0 < ../receipt.log >/dev/null || echo '串口写入失败，继续关机' >&2
 fi
@@ -499,6 +566,7 @@ local_receipt="$dir/local/$output.receipt.json"
 echo '# 查看进度，等待 PHASE_RECEIPT_END 和关机，核对串口 SHA-256'
 cmd gcloud compute instances get-serial-port-output "$vm" "${location[@]}"
 cmd gcloud compute instances describe "$vm" "${location[@]}" --format='value(status)'
+cmd gcloud storage cat "$prefix/results/run.log" --project="$project"
 echo '# 下载与复验，cmp 成功表示输入、输出 SHA-256 和冻结指纹均与回执一致'
 cmd mkdir -p "$dir/local"
 cmd gcloud storage cp "$prefix/results/$output" "$prefix/results/$output.receipt.json" "$dir/" --project="$project"

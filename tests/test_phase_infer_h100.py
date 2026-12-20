@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -282,7 +283,18 @@ class ScriptTests(PhaseTest):
         for command in ("systemctl", "poweroff", "sync", "sleep"):
             self.stub(command, f'echo "{command} $*" >> "$LOG"')
         self.stub("sudo", '[[ $1 == -n ]] || exit 2; shift; "$@"')
-        self.stub("tee", 'cat >/dev/null')
+        self.stub("gcloud", 'echo "unexpected gcloud $*" >> "$LOG"; exit 71')
+        self.stub("tee", 'exec cat >/dev/null')
+        self.stub("timeout", '[[ $1 == --kill-after=5s && ( $2 == 30s || $2 == 10s ) ]] || exit 9; shift 2; exec "$@"')
+        self.stub("df", '''
+if [[ $1 == -Pk && $2 == /var/tmp ]]; then
+    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 209715200 83886080 %s 40%% /\n' \
+        "${AVAILABLE_KIB:-125829120}"
+else
+    exec /bin/df "$@"
+fi
+''')
+        self.stub("nvidia-smi", 'echo "H100 fixture, 81559 MiB, 580.0"')
         self.stub("mktemp", 'exec /usr/bin/mktemp -d "$TEST/job.XXXXXXXX"')
         self.stub("sha256sum", 'exec shasum -a 256 "$@"')
 
@@ -309,8 +321,8 @@ class ScriptTests(PhaseTest):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
             self.shell("-n", path)
         runner = self.runner.read_text()
-        self.assertTrue(runner.splitlines()[2].startswith("trap "))
-        self.assertIn("EXIT", runner.splitlines()[2])
+        self.assertEqual(runner.splitlines()[2], 'trap \'shutdown_now "$?"\' EXIT')
+        self.assertNotIn("mkfifo", runner)
         self.assertIn("sync && sleep 3 && sudo -n systemctl poweroff", runner)
         for key in ("git_head", "torch_version", "code_sha256", "uv_lock_sha256"):
             self.assertIn(lock[key], runner)
@@ -321,12 +333,14 @@ class ScriptTests(PhaseTest):
                   "snapshot_download(repo_id=model, revision=revision", "load_finegrained_fp8_kernel()",
                   "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1", "for order in forward reverse",
                   'read("../reverse.pred.json")[::-1]', 'predict --work work --eval-batch 1 --input ../test.json',
-                  '--receipt "$out.receipt.json"', "PHASE_RECEIPT_BEGIN", "PHASE_RECEIPT_END", "/dev/ttyS0"]
+                  '--receipt "$out.receipt.json"', "PHASE_RECEIPT_BEGIN", "PHASE_RECEIPT_END",
+                  "write_serial tee /dev/ttyS0 < ../receipt.log"]
         indices = [runner.index(s) for s in stages]
         self.assertEqual(indices, sorted(indices))
         launcher = self.launcher.read_text()
         for option in ("--machine-type=a3-highgpu-1g", "--provisioning-model=SPOT", "--max-run-duration=21600s",
-                       "--instance-termination-action=STOP", "--boot-disk-type=pd-balanced", "--boot-disk-size=200GB",
+                       "--instance-termination-action=STOP", "--discard-local-ssds-at-termination-timestamp=true",
+                       "--boot-disk-type=pd-balanced", "--boot-disk-size=200GB",
                        "--metadata-from-file=startup-script=", "--delete-disks=all --quiet", " ".join(phase.ZONES)):
             self.assertIn(option, launcher)
 
@@ -366,6 +380,10 @@ class ScriptTests(PhaseTest):
         write(self.root / "test data.json", [dict(id="x", text="ok", lang="ES")])
         self.stub("uv", r'''
 if [[ $1 == run ]]; then shift 2; exec "$@"; fi
+echo "uv $*" >> "$LOG"
+if [[ $1 == pip ]]; then
+    printf 'cache dirs\n%s\n%s\n%s\n' "${HF_HOME:-}" "${UV_CACHE_DIR:-}" "${TMPDIR:-}" >> "$LOG"
+fi
 ''')
         self.stub("gcloud", r'''
 echo "$*" >> "$LOG"
@@ -373,7 +391,12 @@ case "$1 $2" in
     "storage cp")
         if [[ $3 == gs://* && $4 == gs://* ]]; then cp "$TEST/${3##*/}" "$TEST/${4##*/}" "$5"
         elif [[ $3 == gs://* ]]; then cp "$TEST/${3##*/}" "$4"
-        elif [[ $4 == gs://* ]]; then cp "$3" "$TEST/${4##*/}"
+        elif [[ $4 == gs://* ]]; then
+            if [[ $4 == */run.log && ${FAIL_RUN_LOG:-} == 1 ]]; then
+                echo 'run.log upload refused' >&2
+                exit 77
+            fi
+            cp "$3" "$TEST/${4##*/}"
         else cp "$3" "$4" "$TEST/"
         fi ;;
     "compute instances")
@@ -451,9 +474,22 @@ fi
         return head, output
 
     def test_launcher_startup_checkout_upload_and_successful_shutdown(self):
-        head, _ = self.prepare_launch()
+        head, launch_output = self.prepare_launch()
+        log_uri = next(shlex.split(line)[3] for line in launch_output.splitlines()
+                       if line.startswith("gcloud storage cat "))
+        self.assertRegex(log_uri, r"^gs://test-bucket/phase_ops/aigc-phase2-[^/]+/results/run\.log$")
         output = self.shell("startup.sh")
         calls = self.log.read_text()
+        self.assertIn(f" {log_uri}\n", calls)
+        self.assertEqual((self.root / "run.log").read_text(), output)
+        install = next(line.split() for line in calls.splitlines() if line.startswith("uv pip install "))
+        self.assertEqual(install[5:9], ["--index", "https://download.pytorch.org/whl/cu132",
+                                         "--index-strategy", "unsafe-best-match"])
+        self.assertEqual([arg for arg in install if arg.startswith("torch")], ["torch==2.15.0+cu132"])
+        job = Path(install[4]).parents[2]
+        self.assertIn(f"cache dirs\n{job}/hf_cache\n{job}/uv_cache\n{job}/tmp\n", calls)
+        for directory in ("hf_cache", "uv_cache", "tmp"):
+            self.assertTrue((job / directory).is_dir())
         self.assertLess(calls.index(head), calls.index("snapshot test/model-1"))
         self.assertEqual(calls.count("snapshot test/model-"), 3)
         self.assertIn("load FP8 kernel\npredict ../forward.json\npredict ../reverse.json\npredict ../test.json", calls)
@@ -486,11 +522,100 @@ fi
 
     def test_empty_fp8_kernel_stops_before_offline_prediction(self):
         self.prepare_launch()
-        self.shell("startup.sh", status=1, EMPTY_FP8="1")
+        startup = self.root / "startup.sh"
+        startup.write_text(startup.read_text().replace("/dev/ttyS0", "/dev/null"))
+        self.stub("tee", 'exec cat > "$TEST/serial.log"')
+        output = self.shell("startup.sh", status=1, EMPTY_FP8="1")
         calls = self.log.read_text()
         self.assertIn("load FP8 kernel\n", calls)
         self.assertNotIn("predict ", calls)
+        self.assertRegex(calls, r"storage cp [^\n]+/run\.log gs://test-bucket/[^\n]+/results/run\.log\n")
+        self.assertEqual((self.root / "run.log").read_text(), output)
+        self.assertIn("FP8 kernel 预取未返回内核", output)
+        self.assertRegex(output, r"ERR status=1 line=\d+")
+        self.assertTrue(output.endswith("H100 EXIT 1\n"))
+        self.assertEqual((self.root / "serial.log").read_text(), "".join(output.splitlines(keepends=True)[-80:]))
         self.assertTrue(calls.endswith("systemctl poweroff\n"))
+
+    def test_run_log_upload_failure_preserves_original_status_and_shutdown(self):
+        self.prepare_launch()
+        self.shell("startup.sh", status=1, EMPTY_FP8="1", FAIL_RUN_LOG="1")
+        calls = self.log.read_text().splitlines()
+        self.assertRegex(calls[-4], r"^storage cp [^ ]+/run\.log gs://[^ ]+/results/run\.log$")
+        self.assertEqual(calls[-3:], ["sync ", "sleep 3", "systemctl poweroff"])
+        self.assertFalse((self.root / "run.log").exists())
+
+    def test_run_log_upload_and_shutdown_while_child_keeps_log_open(self):
+        self.prepare_launch()
+        self.stub("uv", '''
+if [[ $1 == pip ]]; then
+    /bin/sleep 60 &
+    echo "$!" > "$TEST/worker.pid"
+fi
+''')
+        output = self.root / "startup.log"
+        # 等待启动脚本本身返回，子进程仍可持有原始输出描述符。
+        with output.open("wb") as log, subprocess.Popen(
+            ["/bin/bash", "startup.sh"], cwd=self.root, env=self.env,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        ) as startup:
+            try:
+                self.assertEqual(startup.wait(timeout=8), 0, output.read_text())
+                os.kill(int((self.root / "worker.pid").read_text()), 0)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(startup.pid, signal.SIGKILL)
+        calls = self.log.read_text().splitlines()
+        self.assertRegex(calls[-4], r"^storage cp [^ ]+/run\.log gs://[^ ]+/results/run\.log$")
+        self.assertEqual(calls[-3:], ["sync ", "sleep 3", "systemctl poweroff"])
+        self.assertEqual((self.root / "run.log").read_bytes(), output.read_bytes())
+        self.assertTrue(output.read_text().endswith("H100 EXIT 0\n"))
+
+    def test_broken_startup_stdout_allows_log_upload_and_shutdown(self):
+        self.prepare_launch()
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as stdout:
+            result = subprocess.run(["/bin/bash", "startup.sh"], cwd=self.root,
+                                    env={**self.env, "EMPTY_FP8": "1"}, stdout=stdout,
+                                    stderr=subprocess.PIPE, text=True, timeout=8)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((self.root / "run.log").read_text().endswith("H100 EXIT 1\n"))
+        self.assertTrue(self.log.read_text().endswith("systemctl poweroff\n"))
+
+    def test_low_space_uses_private_nvme_caches_without_reformatting_existing_fs(self):
+        self.prepare_launch()
+        startup = self.root / "startup.sh"
+        runner = startup.read_text().replace("/dev/disk/by-id/google-local-nvme-ssd-0", str(self.root / "ssd"))
+        runner = runner.replace('[[ -b $nvme_device ]]', '[[ -f $nvme_device ]]')
+        runner = runner.replace("/mnt/nvme", str(self.root / "nvme"))
+        startup.write_text(runner)
+        (self.root / "ssd").touch()
+        self.stub("findmnt", r'''
+echo "findmnt $*" >> "$LOG"
+[[ -n $NVME_MOUNT ]] || exit 1
+printf '%s\n' "$NVME_MOUNT"
+''')
+        self.stub("blkid", 'echo "blkid $*" >> "$LOG"; exit "$PROBE_STATUS"')
+        for command in ("mkfs.ext4", "mount"):
+            self.stub(command, f'echo "{command} $*" >> "$LOG"')
+        for probe_status, existing_mount in (("2", None), ("0", None), ("9", self.root / "mounted nvme")):
+            with self.subTest(probe_status=probe_status, existing_mount=existing_mount):
+                self.log.write_text("")
+                cache = (existing_mount or self.root / "nvme") / "phase-cache"
+                mount_target = str(existing_mount).replace(" ", r"\x20") if existing_mount else ""
+                self.shell("startup.sh", AVAILABLE_KIB="125829119", PROBE_STATUS=probe_status,
+                           NVME_MOUNT=mount_target)
+                calls = self.log.read_text()
+                self.assertTrue(calls.startswith("findmnt "), calls)
+                self.assertEqual("\nblkid -p " in calls, existing_mount is None)
+                self.assertEqual("\nmkfs.ext4 " in calls, probe_status == "2")
+                self.assertEqual("\nmount " in calls, existing_mount is None)
+                if existing_mount is None:
+                    self.assertIn(f"mount {self.root / 'ssd'} {cache.parent}\n", calls)
+                self.assertIn(f"cache dirs\n{cache}/hf\n{cache}/uv\n{cache}/tmp\n", calls)
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+                self.assertTrue((cache / "tmp").is_dir())
 
     def test_serial_timeout_runs_after_upload_and_allows_poweroff(self):
         self.prepare_launch()
@@ -501,6 +626,7 @@ echo 'serial write started' >> "$LOG"
 exec "$REAL" -c 'import time; time.sleep(60)'
 ''')
         self.stub("timeout", '''
+if [[ $1 == --kill-after=5s && $2 == 30s ]]; then shift 2; exec "$@"; fi
 [[ $1 == --kill-after=5s && $2 == 10s ]] || exit 9
 shift 2
 exec "$REAL" - "$@" <<'TIMEOUT'
@@ -530,9 +656,9 @@ exec "$@"
                 self.assertLess(calls.index("storage cp prediction.json prediction.json.receipt.json"),
                                 calls.index("serial write started"))
                 if has_timeout:
-                    self.assertIn("serial write started\nserial write timed out\nsync ", calls)
+                    self.assertIn("serial write started\nserial write timed out\nstorage cp ", calls)
                 else:
-                    self.assertIn("Python serial timeout\nserial write started\nsync ", calls)
+                    self.assertIn("Python serial timeout\nserial write started\nstorage cp ", calls)
                 self.assertTrue(calls.endswith("systemctl poweroff\n"))
 
     def test_failed_create_prints_cleanup_commands_for_possible_instance_zones(self):
