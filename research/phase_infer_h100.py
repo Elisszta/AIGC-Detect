@@ -469,7 +469,7 @@ for zone in "${zones[@]}"; do
     echo "尝试 $vm $zone"
     if gcloud compute instances create "$vm" --project="$project" --zone="$zone" \
         --machine-type=a3-highgpu-1g --provisioning-model=SPOT --maintenance-policy=TERMINATE \
-        --max-run-duration=21600s --instance-termination-action=STOP --no-restart-on-failure \
+        --max-run-duration=21600s --instance-termination-action=STOP --discard-local-ssds-at-termination-timestamp=true --no-restart-on-failure \
         --boot-disk-type=pd-balanced --boot-disk-size=200GB --boot-disk-auto-delete \
         --image-family=common-cu129-ubuntu-2404-nvidia-580 --image-project=deeplearning-platform-release \
         --scopes=storage-rw --metadata-from-file=startup-script="$stage/startup.sh" --quiet; then
