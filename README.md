@@ -1,4 +1,88 @@
-# AIGCTrustDetect · Track 1
+# AIGCTrustDetect @ COLING 2027 · Shared Task 1 (Team `elis404`)
+
+Three-way multilingual detection of **Human-Written Text (`0`, HWT)**, **LLM-Generated Text (`1`, LGT)**, and **Human-Written, LLM-Refined Text (`2`, HLT)** across 8 languages (`ar, de, en, es, fr, pt, ru, zh`).
+
+- **Official Task Page & Rules**: [AIGCTrustDetect @ COLING 2027 Track 1](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1)
+- **Technical Report**: [technical_report.pdf](technical_report.pdf) (same report included in the Phase 2 submission ZIP)
+- **Campaign Ledger & Ablations**: [research/CAMPAIGN_LEDGER.md](research/CAMPAIGN_LEDGER.md)
+
+## Official Datasets (Not Redistributed Here)
+
+Download the official datasets directly from the organizers' GitHub Releases (do **not** commit copies into this repository):
+- **Training set (`train.json`, 19,200 triplets / 57,600 texts)**: [task1-training-v1](https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/tag/task1-training-v1) (`SHA-256: 621a4648674b1674b5258fe1ec459aa7543291ed0150d6cb12051bcfefa5aa9b`)
+- **Phase 1 test set (`testp1.json`, 3,000 texts)**: [task1-phase1-v1](https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/tag/task1-phase1-v1) (`SHA-256: be880a3f5bc35b39d9d97018a7ccea9cbdb8b909dcfd1a8c6d7ee9499b72bf79`)
+- **Phase 2 test set (`testp2.json`, 1,000 texts)**: [task1-phase2-v1](https://github.com/NLP2CT/COLING-2027-Workshop-AIGCTrustDetect/releases/tag/task1-phase2-v1) (`SHA-256: 755e97c91a1feaa4b8bd9215b3c35f1cef3f1e7ba2407e0b26e86c07250f1139`)
+
+## System Summary & Results
+
+Our submission combines four frozen models trained strictly on the official training split (`46,086` texts from seed-`20261207` source-cluster split) with multiscale character n-gram (orders 1–7) edit-extent auxiliary supervision, contiguous 1,536-token inputs, LoRA rank 16, and seed `41`:
+
+| Member | Pretrained Backbone (Pinned HF Revision) | Schedule / Epochs | Full Dev Macro-F1 (5,757) |
+| --- | --- | --- | ---: |
+| `A41` | `Qwen/Qwen4-35B-A3B-FP8` (`96ea0a85`, CPU PLE offload) | Constant LR `1e-4`, 1 epoch | `0.98454` |
+| `C41` | `Qwen/Qwen4-35B-A3B-FP8` (`96ea0a85`, CPU PLE offload) | 6% warmup + cosine `1e-4`, 1 epoch | `0.98576` |
+| `Q35` | `Qwen/Qwen3.5-4B-Base` (`1001bb4d`, NF4 + LoRA) | Constant LR `1e-4`, 1 epoch | `0.98123` |
+| `B` | `BAAI/bge-m3` (`5617a9f6`, BF16 + LoRA) | 6% warmup + cosine `1e-4`, 2 epochs | `0.96975` |
+| **Frozen `GA`** | Equal blend `0.25 (A41 + C41 + Q35 + B)`, zero bias, `--eval-batch 1` | Dev / Blind / Phase 1 | **`0.98732` / `0.98801` / `0.9764`** |
+| **Phase 2 Primary (`candidate_U_headtail`)** | `GA` + drop `B` on unanimous-thirds `ru/es` (`U`) + 50/50 prefix/suffix on truncated docs | Phase 1 Codabench #18996 | **`0.9790`** (`+0.26 pp` vs `GA`) |
+
+## Quick Setup & Reproduction
+
+### 1. Local Environment & Unit/Smoke Verification (Python 3.11 + `uv`)
+
+```bash
+uv sync --locked --python 3.11
+uv run --no-sync python -m unittest discover -s tests -v
+bash run.sh smoke
+```
+
+### 2. Official Data Preparation & Training
+
+```bash
+# Downloads official task1-training-v1/train.json, verifies SHA-256, and writes work/split.json
+bash run.sh prepare
+
+# Qwen4-35B-A3B-FP8 runs require 1x H100 80GB (Python 3.11, torch==2.15.0+cu132, transformers==5.27.1,
+# peft==0.22.0, bitsandbytes==0.51.0, flash-linear-attention==0.6.2, kernels==0.19.3, triton==3.9.0)
+python -m track1 run --work work --models qwen4-35b-fp8-B --seeds 41 --tokens 1536 --layout contiguous \
+    --epochs 1 --batch 1 --accum 8 --micro-batch 4 --eval-batch 1 --lr 0.0001 \
+    --grad-checkpointing --edit-target multiscale                                   # A41
+python -m track1 run --work work --models qwen4-35b-fp8-B --seeds 41 --tokens 1536 --layout contiguous \
+    --epochs 1 --batch 1 --accum 8 --micro-batch 4 --eval-batch 1 --lr 0.0001 \
+    --warmup-ratio 0.06 --lr-schedule cosine --grad-checkpointing --edit-target multiscale  # C41
+python -m track1 run --work work --models qwen3.5-4b-B --seeds 41 --tokens 1536 --layout contiguous \
+    --epochs 1 --batch 1 --accum 8 --eval-batch 1 --lr 0.0001 --grad-checkpointing --edit-target multiscale  # Q35
+python -m track1 run --work work --models bge-m3-B --seeds 41 --tokens 1536 --layout contiguous \
+    --epochs 2 --batch 1 --accum 8 --eval-batch 1 --lr 0.0001 \
+    --warmup-ratio 0.06 --lr-schedule cosine --grad-checkpointing --edit-target multiscale  # B
+```
+
+### 3. Reproducing Phase 2 Predictions (`candidate_U_headtail`)
+
+Inference is strictly single-document independent (`--eval-batch 1`, BF16 autocast, `HF_HUB_OFFLINE=1`, zero test-set adaptation). With `testp2.json` downloaded to `work/official/phase2/testp2.json` and the four frozen member directories under `work/runs/` matching `work/freeze.json`:
+
+```bash
+# Step A: Score all 4 frozen members (prefix + conditional 1,536-token suffix crop on truncated docs)
+python -m research.stage0_diag_h100 score-members \
+    --work work --input work/official/phase2/testp2.json \
+    --out-dir work/official/phase2/scores --eval-batch 1
+
+# Step B: Combine deterministically into candidate_U_headtail.json and validate output schema
+python -m research.stage0_diag_h100 combine-scores \
+    --input work/official/phase2/testp2.json \
+    --scores-dir work/official/phase2/scores \
+    --freeze work/freeze.json \
+    --out-dir work/official/phase2/out
+
+# Step C: Validate final prediction.json against testp2.json IDs, order, and integer labels 0/1/2
+uv run --no-sync python -m research.phase_infer_h100 validate-submission \
+    --phase phase2 --input work/official/phase2/testp2.json \
+    --output work/official/phase2/out/candidate_U_headtail.json --freeze work/freeze.json
+```
+
+---
+
+## 中文详细操作说明
 
 用一篇成文判断作者角色。输出 `0` 为人工原创，`1` 为模型生成，`2` 为人工写作后经模型润色。项目面向 COLING 2027 的八语三分类任务。[官方任务书](https://nlp2ct.github.io/COLING-2027-Workshop-AIGCTrustDetect/shared-tasks/track1)
 
